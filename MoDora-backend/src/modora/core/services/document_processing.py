@@ -62,28 +62,41 @@ async def process_document_task(
 
     try:
         source_p = Path(source_path)
-        # 1. Prioritize using the OCR model; fallback to PDF text extraction when unavailable to ensure the process continues.
+        # 1. Prioritize using the OCR model. Optional PDF text fallback is
+        # controlled by allow_pdf_text_fallback.
         model = None
-        try:
-            model = get_ocr_model(
-                settings=settings, logger=logger, create_if_missing=True
-            )
-        except Exception as e:
-            logger.warning(f"OCR model load failed, using PDF text fallback: {e}")
-        if model is None:
-            logger.warning("OCR model not available, using PDF text fallback")
+        allow_fallback = bool(getattr(settings, "allow_pdf_text_fallback", False))
+        if str(getattr(settings, "ocr_model", "") or "").lower() == "pdf_text":
             ocr_res = extract_pdf_blocks(str(source_p))
         else:
             try:
-                pdf_blocks: list[OCRBlock] = []
-                for page_blocks in model.predict_iter(str(source_p)):
-                    pdf_blocks.extend(page_blocks)
-                ocr_res = OcrExtractResponse(
-                    source=f"file:{source_p}", blocks=pdf_blocks
+                model = get_ocr_model(
+                    settings=settings, logger=logger, create_if_missing=True
                 )
             except Exception as e:
-                logger.warning(f"OCR predict failed, using PDF text fallback: {e}")
+                if not allow_fallback:
+                    logger.error(f"OCR model load failed: {e}")
+                    raise
+                logger.warning(f"OCR model load failed, using PDF text fallback: {e}")
+            if model is None:
+                if not allow_fallback:
+                    raise RuntimeError("OCR model not available")
+                logger.warning("OCR model not available, using PDF text fallback")
                 ocr_res = extract_pdf_blocks(str(source_p))
+            else:
+                try:
+                    pdf_blocks: list[OCRBlock] = []
+                    for page_blocks in model.predict_iter(str(source_p)):
+                        pdf_blocks.extend(page_blocks)
+                    ocr_res = OcrExtractResponse(
+                        source=f"file:{source_p}", blocks=pdf_blocks
+                    )
+                except Exception as e:
+                    if not allow_fallback:
+                        logger.error(f"OCR predict failed: {e}")
+                        raise
+                    logger.warning(f"OCR predict failed, using PDF text fallback: {e}")
+                    ocr_res = extract_pdf_blocks(str(source_p))
 
         # 2. Cache OCR results
         cache_dir = paths.doc_cache_dir(filename)

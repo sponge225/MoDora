@@ -5,33 +5,43 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "modora-backend"
 version = "0.1.0"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.11"
 dependencies = [
   "fastapi",
   "uvicorn",
   "pydantic",
-  "python-Levenshtein",
   "tqdm",
   "numpy",
   "opencv-python",
   "openai",
   "pymupdf",
   "Pillow",
-  "nvidia-ml-py",
-  "huggingface_hub",
-  "transformers>=4.45.0",
+  "python-multipart",
+  "pyyaml>=6.0.2",
+  "chromadb",
+]
+
+[project.optional-dependencies]
+ocr-cpu = [
+  "paddlepaddle==3.2.2",
+  "paddleocr",
+  "paddlex[ocr]>=3.4.2",
+]
+eval = [
+  "python-Levenshtein",
   "pandas",
   "seaborn",
   "matplotlib",
-  "python-multipart",
-  "lmdeploy==0.12.0",
-  "paddleocr",
-  "paddlex>=3.4.2",
-  "chromadb",
+]
+local-llm = [
+  "nvidia-ml-py",
+  "huggingface_hub",
+  "transformers>=4.45.0",
 ]
 
 [project.scripts]
 modora = "modora.lab.cli:main"
+modora-prepare-ocr = "modora.lab.commands.prepare_ocr:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

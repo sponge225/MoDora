@@ -40,9 +40,22 @@ def _coerce_bool(val: Any, default: bool = False) -> bool:
     return default
 
 
-def _read_json(path: str) -> dict[str, Any]:
+def _read_config(path: str) -> dict[str, Any]:
     with open(path, "r", encoding="utf-8") as f:
-        obj = json.load(f)
+        if path.lower().endswith((".yaml", ".yml")):
+            import yaml
+
+            obj = yaml.safe_load(f)
+        else:
+            obj = json.load(f)
+    if isinstance(obj, dict) and isinstance(obj.get("store"), dict):
+        store = dict(obj["store"])
+        dataset_name = str(obj.get("dataset_name", "") or "")
+        if dataset_name:
+            for key, value in list(store.items()):
+                if isinstance(value, str):
+                    store[key] = value.format(dataset_name=dataset_name)
+        return store
     return obj if isinstance(obj, dict) else {}
 
 
@@ -120,6 +133,16 @@ def _coerce_float_or_pair(
         return default
 
 
+def _coerce_optional_int(val: Any, default: int | None) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        text = val.strip().lower()
+        if text in {"", "none", "null", "unlimited", "off"}:
+            return None
+    return max(1, int(val))
+
+
 @dataclass(frozen=True)
 class LlmLocalInstance:
     host: str = "127.0.0.1"
@@ -185,6 +208,12 @@ class Settings:
     model_instances: dict[str, ModelInstance] = field(default_factory=dict)
 
     llm_local_startup_timeout_s: float = 600.0
+    remote_llm_max_concurrency: int | None = 2
+    remote_llm_per_query_concurrency: int | None = 1
+    remote_llm_max_attempts: int = 4
+    remote_llm_base_delay_s: float = 1.0
+    remote_llm_max_delay_s: float = 30.0
+    query_trace_logging: bool = True
 
     ocr_model: str = "ppstructure"
     ocr_device: str = "gpu:7"
@@ -193,6 +222,9 @@ class Settings:
     ocr_text_recognition_batch_size: int = 8
     ocr_use_table_recognition: bool = True
     ocr_use_doc_unwarping: bool = False
+    allow_pdf_text_fallback: bool = False
+    text_extract_workers: int = 4
+    pdf_text_empty_policy: str = "warn"
 
     enable_vector_search: bool = True
 
@@ -232,7 +264,7 @@ class Settings:
                 cfg_path = str(project_root / "local.json")
 
         if os.path.exists(cfg_path):
-            cfg = _read_json(cfg_path)
+            cfg = _read_config(cfg_path)
 
         def pick(key: str, default: Any = None) -> Any:
             env_key = f"MODORA_{key.upper()}"
@@ -244,6 +276,14 @@ class Settings:
             if key in cfg:
                 return cfg[key]
             return default
+
+        def pick_raw(key: str) -> tuple[bool, Any]:
+            env_key = f"MODORA_{key.upper()}"
+            if env_key in os.environ:
+                return True, os.environ[env_key]
+            if key in cfg:
+                return True, cfg[key]
+            return False, None
 
         env = _clean_str(pick("env", "dev"))
         service_name = _clean_str(pick("service_name", "modora-backend"))
@@ -303,9 +343,29 @@ class Settings:
                     api_key=api_key_val,
                     port=port,
                     device=device,
-                )
+        )
 
         llm_local_startup_timeout_s = float(pick("llm_local_startup_timeout_s", 600.0))
+        has_global_limit, global_limit_value = pick_raw("remote_llm_max_concurrency")
+        remote_llm_max_concurrency = _coerce_optional_int(
+            global_limit_value if has_global_limit else 2,
+            default=2,
+        )
+        has_query_limit, query_limit_value = pick_raw("remote_llm_per_query_concurrency")
+        remote_llm_per_query_concurrency = _coerce_optional_int(
+            query_limit_value if has_query_limit else 1,
+            default=1,
+        )
+        remote_llm_max_attempts = max(
+            1, int(pick("remote_llm_max_attempts", 4) or 4)
+        )
+        remote_llm_base_delay_s = max(
+            0.0, float(pick("remote_llm_base_delay_s", 1.0) or 1.0)
+        )
+        remote_llm_max_delay_s = max(
+            remote_llm_base_delay_s,
+            float(pick("remote_llm_max_delay_s", 30.0) or 30.0),
+        )
 
         ocr_model = _clean_str(pick("ocr_model", "ppstructure"))
         ocr_device = _clean_str(pick("ocr_device", "gpu:7")) or "gpu:7"
@@ -322,8 +382,20 @@ class Settings:
         ocr_use_doc_unwarping = _coerce_bool(
             pick("ocr_use_doc_unwarping", False), default=False
         )
+        allow_pdf_text_fallback = _coerce_bool(
+            pick("allow_pdf_text_fallback", False), default=False
+        )
+        text_extract_workers = max(1, int(pick("text_extract_workers", 4) or 4))
+        pdf_text_empty_policy = (
+            _clean_str(pick("pdf_text_empty_policy", "warn")) or "warn"
+        ).lower()
+        if pdf_text_empty_policy not in {"warn", "fail", "ignore"}:
+            pdf_text_empty_policy = "warn"
         enable_vector_search = _coerce_bool(
             pick("enable_vector_search", True), default=True
+        )
+        query_trace_logging = _coerce_bool(
+            pick("query_trace_logging", True), default=True
         )
 
         repo_root = Path(__file__).resolve().parents[4]
@@ -363,6 +435,12 @@ class Settings:
             rerank_model_name=rerank_model_name,
             model_instances=model_instances,
             llm_local_startup_timeout_s=llm_local_startup_timeout_s,
+            remote_llm_max_concurrency=remote_llm_max_concurrency,
+            remote_llm_per_query_concurrency=remote_llm_per_query_concurrency,
+            remote_llm_max_attempts=remote_llm_max_attempts,
+            remote_llm_base_delay_s=remote_llm_base_delay_s,
+            remote_llm_max_delay_s=remote_llm_max_delay_s,
+            query_trace_logging=query_trace_logging,
             ocr_model=ocr_model,
             ocr_device=ocr_device,
             ocr_lang=ocr_lang,
@@ -370,5 +448,8 @@ class Settings:
             ocr_text_recognition_batch_size=ocr_text_recognition_batch_size,
             ocr_use_table_recognition=ocr_use_table_recognition,
             ocr_use_doc_unwarping=ocr_use_doc_unwarping,
+            allow_pdf_text_fallback=allow_pdf_text_fallback,
+            text_extract_workers=text_extract_workers,
+            pdf_text_empty_policy=pdf_text_empty_policy,
             enable_vector_search=enable_vector_search,
         )

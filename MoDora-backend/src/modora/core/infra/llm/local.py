@@ -7,6 +7,11 @@ from openai import AsyncOpenAI
 
 from modora.core.infra.llm.base import BaseAsyncLLMClient
 from modora.core.infra.llm.process import _resolve_model_path
+from modora.core.infra.llm.usage import (
+    add_usage,
+    estimate_text_tokens,
+    usage_from_response,
+)
 from modora.core.settings import Settings
 
 
@@ -143,13 +148,22 @@ class AsyncLocalLLMClient(BaseAsyncLLMClient):
         for i in range(len(base_urls)):
             base_url = base_urls[(start + i) % len(base_urls)]
             try:
-                client = AsyncOpenAI(base_url=base_url, api_key=api_key)
-                response = await client.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    max_completion_tokens=8192,
-                )
-                return response.choices[0].message.content or ""
+                async with AsyncOpenAI(base_url=base_url, api_key=api_key) as client:
+                    response = await client.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        max_completion_tokens=8192,
+                    )
+                content = response.choices[0].message.content or ""
+                usage = usage_from_response(response)
+                if usage is None:
+                    add_usage(
+                        estimate_text_tokens(prompt),
+                        estimate_text_tokens(content),
+                    )
+                else:
+                    add_usage(*usage)
+                return content
             except Exception as e:
                 last_exc = e
                 continue

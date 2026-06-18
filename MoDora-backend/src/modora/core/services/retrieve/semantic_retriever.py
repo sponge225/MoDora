@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import logging
+import time
 
 from modora.core.settings import Settings
 from modora.core.domain import CCTree, CCTreeNode, RetrievalResult
@@ -25,6 +26,9 @@ class SemanticRetriever:
         )
         self.cropper = PDFCropper()
 
+    def _trace_enabled(self) -> bool:
+        return bool(getattr(self.settings, "query_trace_logging", True))
+
     async def retrieve(
         self,
         tree: CCTree,
@@ -41,9 +45,25 @@ class SemanticRetriever:
         Returns:
             RetrievalResult: Retrieval results.
         """
+        retrieve_t0 = time.monotonic()
         nodes = {"root": tree.root}
+        trace_enabled = self._trace_enabled()
+        if trace_enabled:
+            logger.info("semantic retrieve started")
         result = await self._retrieve_recursive(nodes, query, source_path)
         result.normalize_locations()
+        elapsed_s = time.monotonic() - retrieve_t0
+        result.timing["semantic_retrieve_s"] = (
+            result.timing.get("semantic_retrieve_s", 0.0) + elapsed_s
+        )
+        if trace_enabled:
+            logger.info(
+                "semantic retrieve finished "
+                f"(elapsed_s={elapsed_s:.2f}, locations={len(result.locations)}, "
+                f"text_segments={len(result.text_map)}, "
+                f"select_children_s={result.timing.get('select_children_s', 0.0):.2f}, "
+                f"relevance_s={result.timing.get('relevance_s', 0.0):.2f})"
+            )
         return result
 
     async def _retrieve_recursive(
@@ -51,6 +71,7 @@ class SemanticRetriever:
         nodes: dict[str, CCTreeNode],
         query: str,
         source_path: str | dict[str, str],
+        depth: int = 0,
     ) -> RetrievalResult:
         """Internal recursive method to process nodes level by level.
 
@@ -68,15 +89,34 @@ class SemanticRetriever:
             return result
 
         # 1. Process the current level
+        level_t0 = time.monotonic()
+        trace_enabled = self._trace_enabled()
+        if trace_enabled:
+            logger.info(
+                "semantic level started "
+                f"(depth={depth}, node_count={len(nodes)}, sample_paths={list(nodes.keys())[:3]})"
+            )
         current_result, next_level_nodes = await self._process_level(
             nodes, query, source_path
+        )
+        if trace_enabled:
+            logger.info(
+                "semantic level finished "
+                f"(depth={depth}, elapsed_s={round(time.monotonic() - level_t0, 2)}, "
+                f"locations={len(current_result.locations)}, "
+                f"text_segments={len(current_result.text_map)}, "
+                f"next_nodes={len(next_level_nodes)})"
+            )
+        current_result.timing["level_s"] = (
+            current_result.timing.get("level_s", 0.0)
+            + (time.monotonic() - level_t0)
         )
         result.update(current_result)
 
         # 2. Process the next level (recursive)
         if next_level_nodes:
             next_level_result = await self._retrieve_recursive(
-                next_level_nodes, query, source_path
+                next_level_nodes, query, source_path, depth + 1
             )
             result.update(next_level_result)
 
@@ -120,6 +160,8 @@ class SemanticRetriever:
 
             tasks.append(self._process_single_node(path, node, query, current_source))
 
+        if self._trace_enabled():
+            logger.info(f"semantic processing nodes concurrently (count={len(tasks)})")
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         for res in results:
@@ -153,9 +195,19 @@ class SemanticRetriever:
 
         try:
             # Check relevance (asynchronous)
-            if node.has_content() and await self._is_relevant(
-                node, path, source_path, query
-            ):
+            if node.has_content():
+                relevance_t0 = time.monotonic()
+                is_relevant = await self._is_relevant(
+                    node, path, source_path, query
+                )
+                result.timing["relevance_s"] = (
+                    result.timing.get("relevance_s", 0.0)
+                    + (time.monotonic() - relevance_t0)
+                )
+            else:
+                is_relevant = False
+
+            if is_relevant:
                 if node.data:
                     result.text_map[path] = node.data
                 if node.location:
@@ -164,7 +216,12 @@ class SemanticRetriever:
 
             # If child nodes exist, perform selection
             if node.children:
+                select_t0 = time.monotonic()
                 title_list = await self._select_children(node, query, path)
+                result.timing["select_children_s"] = (
+                    result.timing.get("select_children_s", 0.0)
+                    + (time.monotonic() - select_t0)
+                )
                 self._get_children(title_list, selected_children, node, path)
 
         except Exception as e:
@@ -192,15 +249,25 @@ class SemanticRetriever:
         # Run PDF cropping in executor as it involves blocking IO/CPU operations
         loop = asyncio.get_running_loop()
         try:
+            crop_t0 = time.monotonic()
             image = await loop.run_in_executor(
                 None, self.cropper.crop_image, source_path, node.location
             )
+            crop_elapsed_s = time.monotonic() - crop_t0
         except Exception as e:
             logger.error(f"Error cropping image for node {path}: {e}")
             return False
 
         # check_node_mm returns a boolean directly in BaseAsyncLLMClient
-        return await self.llm.check_node_mm(titled_data, query, image)
+        llm_t0 = time.monotonic()
+        result = await self.llm.check_node_mm(titled_data, query, image)
+        if self._trace_enabled():
+            logger.info(
+                "semantic relevance finished "
+                f"(path={path}, crop_s={crop_elapsed_s:.2f}, "
+                f"llm_s={time.monotonic() - llm_t0:.2f}, relevant={result})"
+            )
+        return result
 
     async def _select_children(
         self, node: CCTreeNode, query: str, path: str
@@ -217,12 +284,25 @@ class SemanticRetriever:
         """
         metadata_map = node.get_metadata_map()
         children_list = list(node.children.keys())
+        trace_enabled = self._trace_enabled()
+        if trace_enabled:
+            logger.info(
+                "semantic select_children started "
+                f"(path={path}, children={len(children_list)})"
+            )
 
         prompt = select_children_prompt.format(
             query=query, list=children_list, path=path, metadata_map=metadata_map
         )
 
+        select_t0 = time.monotonic()
         res = await self.llm.generate_text(prompt)
+        if trace_enabled:
+            logger.info(
+                "semantic select_children llm returned "
+                f"(path={path}, elapsed_s={round(time.monotonic() - select_t0, 2)}, "
+                f"response_chars={len(res or '')})"
+            )
 
         title_list = []
         try:
@@ -236,9 +316,10 @@ class SemanticRetriever:
             )
             title_list = []
 
-        logger.info(
-            f"Select Children : {title_list}", extra={"path": path, "query": query}
-        )
+        if trace_enabled:
+            logger.info(
+                f"Select Children : {title_list}", extra={"path": path, "query": query}
+            )
         return title_list
 
     def _get_children(

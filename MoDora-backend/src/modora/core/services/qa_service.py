@@ -1,5 +1,6 @@
 import ast
 import logging
+import time
 from typing import Tuple, List
 
 from modora.core.settings import Settings
@@ -46,6 +47,31 @@ class QAService:
             else None
         )
         self.location_retriever = LocationRetriever()
+
+    def _trace_enabled(self) -> bool:
+        return bool(getattr(self.settings, "query_trace_logging", True))
+
+    async def aclose(self) -> None:
+        clients = [
+            self.remote_llm,
+            getattr(self.semantic_retriever, "llm", None),
+        ]
+        if self.vector_retriever is not None:
+            clients.extend(
+                [
+                    getattr(self.vector_retriever, "embedding_client", None),
+                    getattr(self.vector_retriever, "rerank_client", None),
+                ]
+            )
+
+        seen: set[int] = set()
+        for client in clients:
+            if client is None or id(client) in seen:
+                continue
+            seen.add(id(client))
+            close = getattr(client, "aclose", None)
+            if close is not None:
+                await close()
 
     async def extract_location(self, query: str) -> Tuple[List[int], List[float]]:
         """Extracts location information (page numbers and coordinates) from the query string.
@@ -182,11 +208,40 @@ class QAService:
         Returns:
             dict: The QA response and trace information.
         """
+        qa_t0 = time.monotonic()
+        timing: dict[str, float] = {}
+        trace_enabled = self._trace_enabled()
+        if trace_enabled:
+            logger.info(
+                "qa service started "
+                f"(query={query[:80]!r}, multi_doc={isinstance(source_path, dict)})",
+                extra={
+                    "query_preview": query[:80],
+                    "multi_doc": isinstance(source_path, dict),
+                },
+            )
+        stage_t0 = time.monotonic()
         page_list, position_vector = await self.extract_location(query)
+        raw_elapsed_s = time.monotonic() - stage_t0
+        timing["extract_location_s"] = raw_elapsed_s
+        elapsed_s = round(raw_elapsed_s, 2)
+        if trace_enabled:
+            logger.info(
+                "qa stage finished "
+                f"(stage=extract_location, elapsed_s={elapsed_s}, "
+                f"page_list={page_list}, position_vector={position_vector})",
+                extra={
+                    "stage": "extract_location",
+                    "elapsed_s": elapsed_s,
+                    "page_list": page_list,
+                    "position_vector": position_vector,
+                },
+            )
 
         result = RetrievalResult()
 
         # 1. Retrieval
+        stage_t0 = time.monotonic()
         if -1 in page_list and position_vector == [-1.0, -1.0]:
             semantic_result = await self.semantic_retriever.retrieve(
                 tree, query, source_path
@@ -199,7 +254,11 @@ class QAService:
                 vector_result = RetrievalResult()
             result.update(semantic_result)
             result.update(vector_result)
+            semantic_timing = getattr(semantic_result, "timing", {}) or {}
+            vector_timing = getattr(vector_result, "timing", {}) or {}
         else:
+            semantic_timing = {}
+            vector_timing = {}
             # Location retrieval currently only supports single documents; can be extended later
             actual_source = (
                 list(source_path.values())[0]
@@ -209,9 +268,45 @@ class QAService:
             result = self.location_retriever.retrieve(
                 tree, page_list, position_vector, actual_source
             )
+        raw_elapsed_s = time.monotonic() - stage_t0
+        timing["retrieve_s"] = raw_elapsed_s
+        timing["semantic_retrieve_s"] = float(
+            semantic_timing.get("semantic_retrieve_s", 0.0) or 0.0
+        )
+        timing["semantic_select_children_s"] = float(
+            semantic_timing.get("select_children_s", 0.0) or 0.0
+        )
+        timing["semantic_relevance_s"] = float(
+            semantic_timing.get("relevance_s", 0.0) or 0.0
+        )
+        timing["vector_retrieve_s"] = float(
+            vector_timing.get("vector_retrieve_s", 0.0) or 0.0
+        )
+        elapsed_s = round(raw_elapsed_s, 2)
+        if trace_enabled:
+            logger.info(
+                "qa stage finished "
+                f"(stage=retrieve, elapsed_s={elapsed_s}, "
+                f"locations={len(result.locations)}, text_segments={len(result.text_map)})",
+                extra={
+                    "stage": "retrieve",
+                    "elapsed_s": elapsed_s,
+                    "locations_count": len(result.locations),
+                    "text_segments": len(result.text_map),
+                },
+            )
 
         # 2. Process results and reason
+        stage_t0 = time.monotonic()
         schema = tree.get_structure()
+        raw_elapsed_s = time.monotonic() - stage_t0
+        timing["schema_s"] = raw_elapsed_s
+        elapsed_s = round(raw_elapsed_s, 2)
+        if trace_enabled:
+            logger.info(
+                f"qa stage finished (stage=schema, elapsed_s={elapsed_s})",
+                extra={"stage": "schema", "elapsed_s": elapsed_s},
+            )
         answer = "None"
         trace = [
             {
@@ -261,24 +356,56 @@ class QAService:
         try:
             if result.locations or result.text_map:
                 # Crop images based on precise locations
+                stage_t0 = time.monotonic()
                 images = self.cropper.crop_image(
                     source_path, result.locations, file_names=file_names
                 )
+                raw_elapsed_s = time.monotonic() - stage_t0
+                timing["crop_images_s"] = raw_elapsed_s
+                elapsed_s = round(raw_elapsed_s, 2)
+                if trace_enabled:
+                    logger.info(
+                        "qa stage finished "
+                        f"(stage=crop_images, elapsed_s={elapsed_s}, "
+                        f"locations={len(result.locations)}, images={len(images)})",
+                        extra={
+                            "stage": "crop_images",
+                            "elapsed_s": elapsed_s,
+                            "locations_count": len(result.locations),
+                            "image_count": len(images),
+                        },
+                    )
 
-                logger.info(
-                    f"Reasoning with {len(result.text_map)} text segments and {len(images)} images",
-                    extra={
-                        "text_keys": list(result.text_map.keys()),
-                        "locations_count": len(result.locations),
-                    },
-                )
+                if trace_enabled:
+                    logger.info(
+                        f"Reasoning with {len(result.text_map)} text segments and {len(images)} images",
+                        extra={
+                            "text_keys": list(result.text_map.keys()),
+                            "locations_count": len(result.locations),
+                        },
+                    )
 
+                stage_t0 = time.monotonic()
                 answer = await self.remote_llm.reason_retrieved(
                     query=query,
                     evidence=str(result.text_map),
                     images=images,
                     schema=str(schema),
                 )
+                raw_elapsed_s = time.monotonic() - stage_t0
+                timing["reason_retrieved_s"] = raw_elapsed_s
+                elapsed_s = round(raw_elapsed_s, 2)
+                if trace_enabled:
+                    logger.info(
+                        "qa stage finished "
+                        f"(stage=reason_retrieved, elapsed_s={elapsed_s}, "
+                        f"answer_chars={len(answer or '')})",
+                        extra={
+                            "stage": "reason_retrieved",
+                            "elapsed_s": elapsed_s,
+                            "answer_chars": len(answer or ""),
+                        },
+                    )
             else:
                 logger.warning("No retrieval results found, skipping normal reasoning")
                 answer = "None"
@@ -288,15 +415,45 @@ class QAService:
             answer = "None"
 
         # 3. Verification and fallback
-        if not await self.remote_llm.check_answer(query, answer):
+        stage_t0 = time.monotonic()
+        answer_ok = await self.remote_llm.check_answer(query, answer)
+        raw_elapsed_s = time.monotonic() - stage_t0
+        timing["check_answer_s"] = raw_elapsed_s
+        elapsed_s = round(raw_elapsed_s, 2)
+        if trace_enabled:
+            logger.info(
+                "qa stage finished "
+                f"(stage=check_answer, elapsed_s={elapsed_s}, answer_ok={answer_ok})",
+                extra={
+                    "stage": "check_answer",
+                    "elapsed_s": elapsed_s,
+                    "answer_ok": answer_ok,
+                },
+            )
+        if not answer_ok:
             trace.append({"step": "fallback", "reason": "verification_failed"})
             # Fallback to whole-page reasoning (multi-document mode does not support whole-page fallback yet, or only for the first document)
             if isinstance(source_path, str):
+                stage_t0 = time.monotonic()
                 whole_doc = self.cropper.pdf_to_base64(source_path)
                 clean_tree_data = tree.get_clean_structure()
                 answer = await self.remote_llm.reason_whole(
                     query=query, data=str(clean_tree_data), image=whole_doc
                 )
+                raw_elapsed_s = time.monotonic() - stage_t0
+                timing["reason_whole_s"] = raw_elapsed_s
+                elapsed_s = round(raw_elapsed_s, 2)
+                if trace_enabled:
+                    logger.info(
+                        "qa stage finished "
+                        f"(stage=reason_whole, elapsed_s={elapsed_s}, "
+                        f"answer_chars={len(answer or '')})",
+                        extra={
+                            "stage": "reason_whole",
+                            "elapsed_s": elapsed_s,
+                            "answer_chars": len(answer or ""),
+                        },
+                    )
             else:
                 logger.warning(
                     "Multi-doc mode does not support whole-page fallback yet"
@@ -320,9 +477,24 @@ class QAService:
             updates = tree.update_impact(path)
             all_impact_updates.update(updates)
 
+        total_elapsed_s = time.monotonic() - qa_t0
+        timing["qa_total_s"] = total_elapsed_s
+        if trace_enabled:
+            logger.info(
+                "qa service finished "
+                f"(elapsed_s={round(total_elapsed_s, 2)}, "
+                f"retrieved_docs={len(retrieved_docs)}, answer_chars={len(answer or '')})",
+                extra={
+                    "elapsed_s": round(total_elapsed_s, 2),
+                    "retrieved_docs": len(retrieved_docs),
+                    "answer_chars": len(answer or ""),
+                },
+            )
+
         return {
             "answer": answer,
             "retrieved_documents": retrieved_docs,
             "node_impacts": all_impact_updates,
             "retrieval_trace": trace,
+            "timing": timing,
         }

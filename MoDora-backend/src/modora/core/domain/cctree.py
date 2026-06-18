@@ -380,6 +380,7 @@ class RetrievalResult:
     locations_by_file_page: Dict[tuple[str | None, int], List[Location]] = field(
         default_factory=dict
     )
+    timing: Dict[str, float] = field(default_factory=dict)
 
     def update(self, other: "RetrievalResult") -> None:
         """Merges another retrieval result.
@@ -389,6 +390,8 @@ class RetrievalResult:
         """
         self.text_map.update(other.text_map)
         self.locations.extend(other.locations)
+        for key, value in other.timing.items():
+            self.timing[key] = self.timing.get(key, 0.0) + value
         if other.locations_by_path:
             for path, locs in other.locations_by_path.items():
                 if not locs:

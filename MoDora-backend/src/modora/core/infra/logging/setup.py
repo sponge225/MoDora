@@ -43,6 +43,13 @@ class _ContextFilter(logging.Filter):
         return True
 
 
+class _DropHttpxRequestInfo(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name != "httpx" or record.levelno != logging.INFO:
+            return True
+        return not record.getMessage().startswith("HTTP Request:")
+
+
 _STANDARD_LOG_RECORD_ATTRS = {
     "name",
     "msg",
@@ -214,9 +221,11 @@ def configure_logging(settings: Settings) -> None:
     fmt_text = "%(asctime)s %(levelname)s %(name)s [req=%(request_id)s run=%(run_id)s] %(message)s"
     datefmt = "%Y-%m-%d %H:%M:%S"
     context_filter = _ContextFilter()
+    httpx_filter = _DropHttpxRequestInfo()
 
     console = logging.StreamHandler()
     console.addFilter(context_filter)
+    console.addFilter(httpx_filter)
     # Always print to console in text format
     console.setFormatter(_TextFormater(fmt_text, datefmt=datefmt, color=True))
     root.addHandler(console)
@@ -230,6 +239,7 @@ def configure_logging(settings: Settings) -> None:
             log_path, maxBytes=20 * 1024 * 1024, backupCount=10, encoding="utf-8"
         )
         fh.addFilter(context_filter)
+        fh.addFilter(httpx_filter)
         if settings.log_format.lower() == "json":
             fh.setFormatter(_JsonFormatter(datefmt=datefmt))
         else:

@@ -1,12 +1,16 @@
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Union
+
+
+CacheKey = Union[int, str]
 
 
 @dataclass(frozen=True)
 class BuildTreeJob:
     """Data class for tree construction tasks."""
 
-    num: int
+    num: CacheKey
     pdf_path: Path
     co_path: Path
     out_dir: Path
@@ -30,7 +34,7 @@ class QAJob:
 class PreprocessJob:
     """Data class for preprocessing tasks."""
 
-    idx: int
+    idx: CacheKey
     pdf_path: str
     out_dir: str
     res_path: str

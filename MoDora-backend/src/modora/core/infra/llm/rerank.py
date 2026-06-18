@@ -4,6 +4,11 @@ import logging
 from typing import List
 
 from modora.core.infra.llm.base import _build_headers, _normalize_endpoint, _post_json
+from modora.core.infra.llm.usage import (
+    add_usage,
+    estimate_text_tokens,
+    usage_from_response,
+)
 from modora.core.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -44,6 +49,15 @@ class AsyncRerankClient:
         }
 
         data = await _post_json(url, payload=payload, headers=headers, timeout=30.0)
+        usage = usage_from_response(data)
+        if usage is None:
+            add_usage(
+                estimate_text_tokens(query)
+                + sum(estimate_text_tokens(doc) for doc in documents),
+                0,
+            )
+        else:
+            add_usage(*usage)
 
         # Parse results
         # Expecting: {"results": [{"index": int, "relevance_score": float}, ...]}

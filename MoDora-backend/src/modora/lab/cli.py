@@ -13,30 +13,69 @@ from modora.lab.commands import (
     register_evaluate,
     register_financebench,
     register_health,
+    register_prepare_ocr,
     register_preprocess,
     register_qa,
     register_cache_images,
 )
 
 
+_COMMAND_REGISTERS = {
+    "build-tree": register_build_tree,
+    "health": register_health,
+    "config-show": register_config,
+    "qa": register_qa,
+    "batch-qa": register_batch_qa,
+    "evaluate": register_evaluate,
+    "financebench-prepare": register_financebench,
+    "financebench-qa": register_financebench,
+    "financebench-qa-multidoc": register_financebench,
+    "financebench-evaluate": register_financebench,
+    "prepare-ocr": register_prepare_ocr,
+    "ocr": register_preprocess,
+    "cache-images": register_cache_images,
+}
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv_list = list(argv) if argv is not None else None
+    if argv_list is None:
+        import sys
+
+        argv_list = sys.argv[1:]
+
+    if "-h" in argv_list or "--help" in argv_list:
+        help_index = min(
+            [i for i, value in enumerate(argv_list) if value in {"-h", "--help"}]
+        )
+        non_option_args = [value for value in argv_list[:help_index] if not value.startswith("-")]
+        if not non_option_args:
+            commands = ", ".join(_COMMAND_REGISTERS)
+            print("usage: modora [-h] [--config CONFIG] [--run-id RUN_ID] <command> ...")
+            print()
+            print("commands:")
+            print(f"  {commands}")
+            return 0
+
+    bootstrap = argparse.ArgumentParser(prog="modora", add_help=False)
+    bootstrap.add_argument("--config", default=None)
+    bootstrap.add_argument("--run-id", default=None)
+    bootstrap.add_argument("cmd", nargs="?")
+    known, _ = bootstrap.parse_known_args(argv_list)
+
     parser = argparse.ArgumentParser(prog="modora")
     parser.add_argument("--config", default=None)
     parser.add_argument("--run-id", default=None)
 
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    register_build_tree(sub)
-    register_health(sub)
-    register_config(sub)
-    register_qa(sub)
-    register_batch_qa(sub)
-    register_evaluate(sub)
-    register_financebench(sub)
-    register_preprocess(sub)
-    register_cache_images(sub)
+    if known.cmd in _COMMAND_REGISTERS:
+        _COMMAND_REGISTERS[known.cmd](sub)
+    else:
+        for register in dict.fromkeys(_COMMAND_REGISTERS.values()):
+            register(sub)
 
-    args = parser.parse_args(argv)
+    args = parser.parse_args(argv_list)
 
     settings = Settings.load(args.config)
     configure_logging(settings)

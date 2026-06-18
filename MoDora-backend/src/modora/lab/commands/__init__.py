@@ -1,21 +1,33 @@
-from .batch_qa import register as register_batch_qa
-from .build_tree import register as register_build_tree
-from .config import register as register_config
-from .evaluate import register as register_evaluate
-from .financebench import register as register_financebench
-from .health import register as register_health
-from .preprocess import register as register_preprocess
-from .cache_images import register as register_cache_images
-from .qa import register as register_qa
+from __future__ import annotations
 
-__all__ = [
-    "register_batch_qa",
-    "register_build_tree",
-    "register_config",
-    "register_evaluate",
-    "register_financebench",
-    "register_health",
-    "register_preprocess",
-    "register_cache_images",
-    "register_qa",
-]
+from importlib import import_module
+from typing import Callable
+
+
+_REGISTER_MODULES = {
+    "register_batch_qa": "batch_qa",
+    "register_build_tree": "build_tree",
+    "register_config": "config",
+    "register_evaluate": "evaluate",
+    "register_financebench": "financebench",
+    "register_health": "health",
+    "register_prepare_ocr": "prepare_ocr",
+    "register_preprocess": "preprocess",
+    "register_cache_images": "cache_images",
+    "register_qa": "qa",
+}
+
+
+def __getattr__(name: str) -> Callable:
+    module_name = _REGISTER_MODULES.get(name)
+    if module_name is None:
+        raise AttributeError(name)
+
+    def _register(*args, **kwargs):
+        module = import_module(f"{__name__}.{module_name}")
+        return module.register(*args, **kwargs)
+
+    return _register
+
+
+__all__ = list(_REGISTER_MODULES)

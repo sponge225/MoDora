@@ -4,6 +4,11 @@ import logging
 from typing import List, Union
 
 from modora.core.infra.llm.base import _build_headers, _normalize_endpoint, _post_json
+from modora.core.infra.llm.usage import (
+    add_usage,
+    estimate_text_tokens,
+    usage_from_response,
+)
 from modora.core.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -39,6 +44,12 @@ class AsyncEmbeddingClient:
             data = await _post_json(url, payload=payload, headers=headers, timeout=60.0)
             if "data" not in data:
                 raise ValueError(f"Unexpected embedding API response format: {data}")
+
+            usage = usage_from_response(data)
+            if usage is None:
+                add_usage(sum(estimate_text_tokens(item) for item in text), 0)
+            else:
+                add_usage(*usage)
 
             results = sorted(data["data"], key=lambda x: x["index"])
             return [item["embedding"] for item in results]

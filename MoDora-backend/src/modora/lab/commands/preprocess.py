@@ -20,6 +20,7 @@ from modora.core.infra.ocr.manager import ensure_ocr_model_loaded, get_ocr_model
 from modora.core.infra.pdf.fallback import extract_pdf_blocks
 from modora.core.infra.logging.setup import configure_logging
 from modora.core.infra.llm import ensure_llm_local_loaded, shutdown_llm_local
+from modora.core.infra.llm.usage import track_token_usage
 from modora.core.utils.fs import iter_pdf_paths
 from modora.core.utils.pydantic import pydantic_dump, pydantic_validate
 from modora.core.utils.config import load_ui_settings_from_config
@@ -35,7 +36,7 @@ def _safe_size(path: str) -> int | None:
 
 def _component_worker_wrapper(
     res_path: str, co_path: str, config_path: str | None
-) -> tuple[int, int, float]:
+) -> tuple[int, int, float, int, int]:
     """Component extraction worker function.
 
     Runs in a separate process to avoid GIL and segmentation fault issues
@@ -47,7 +48,8 @@ def _component_worker_wrapper(
         config_path: Path to the configuration file.
 
     Returns:
-        A tuple containing (number of blocks, number of components, elapsed time).
+        A tuple containing (number of blocks, number of components, elapsed time,
+        prompt tokens, completion tokens).
     """
 
     logger = logging.getLogger("modora.preprocess.worker")
@@ -55,7 +57,11 @@ def _component_worker_wrapper(
         logging.basicConfig(level=logging.INFO)
 
     # Run asynchronous logic in the worker process's own event loop
-    return asyncio.run(_run_get_components(res_path, co_path, logger, config_path))
+    with track_token_usage() as usage:
+        blocks_n, body_n, elapsed = asyncio.run(
+            _run_get_components(res_path, co_path, logger, config_path)
+        )
+    return blocks_n, body_n, elapsed, usage.prompt_tokens, usage.completion_tokens
 
 
 def _ocr_worker_run(
@@ -75,46 +81,90 @@ def _ocr_worker_run(
     t0 = time.monotonic()
     logger = logging.getLogger("modora.preprocess.ocr_worker")
 
-    # Ensure configuration is reloaded and OCR model is initialized
     settings = Settings.load(config_path)
-    ensure_ocr_model_loaded(settings, logger)
-
-    model = get_ocr_model()
-    if model is None:
-        raise RuntimeError("OCR model not loaded")
-
+    allow_fallback = bool(getattr(settings, "allow_pdf_text_fallback", False))
     try:
-        pdf_blocks: list[OCRBlock] = []
-        source = f"file:{pdf_path}"
-        pages_processed = 0
-        logger.info(
-            "ocr predict started",
+        ensure_ocr_model_loaded(settings, logger)
+        model = get_ocr_model()
+    except Exception as e:
+        if not allow_fallback:
+            logger.error(
+                "ocr model load failed",
+                extra={
+                    "task_name": "ocr",
+                    "stage": "load_model",
+                    "pdf_id": pdf_id,
+                    "pdf": pdf_path,
+                    "error": str(e),
+                    "allow_pdf_text_fallback": allow_fallback,
+                },
+                exc_info=True,
+            )
+            raise
+        logger.warning(
+            "ocr model load failed, using pdf text fallback",
             extra={
                 "task_name": "ocr",
-                "stage": "predict",
+                "stage": "load_model",
                 "pdf_id": pdf_id,
                 "pdf": pdf_path,
+                "error": str(e),
+                "allow_pdf_text_fallback": allow_fallback,
             },
+            exc_info=True,
         )
-        for page_blocks in model.predict_iter(pdf_path):
-            pdf_blocks.extend(page_blocks)
-            pages_processed += 1
-            if pages_processed == 1 or pages_processed % 10 == 0:
-                logger.info(
-                    "ocr page processed",
-                    extra={
-                        "task_name": "ocr",
-                        "stage": "predict",
-                        "pdf_id": pdf_id,
-                        "pdf": pdf_path,
-                        "pages_processed": pages_processed,
-                        "blocks_so_far": len(pdf_blocks),
-                        "elapsed_s": round(time.monotonic() - t0, 2),
-                    },
-                )
-        ocr_res = OcrExtractResponse(source=source, blocks=pdf_blocks)
-        fallback_used = False
+        model = None
+
+    try:
+        pages_processed = 0
+        if model is None:
+            ocr_res = extract_pdf_blocks(pdf_path)
+            fallback_used = True
+        else:
+            pdf_blocks: list[OCRBlock] = []
+            source = f"file:{pdf_path}"
+            logger.info(
+                "ocr predict started",
+                extra={
+                    "task_name": "ocr",
+                    "stage": "predict",
+                    "pdf_id": pdf_id,
+                    "pdf": pdf_path,
+                },
+            )
+            for page_blocks in model.predict_iter(pdf_path):
+                pdf_blocks.extend(page_blocks)
+                pages_processed += 1
+                if pages_processed == 1 or pages_processed % 10 == 0:
+                    logger.info(
+                        "ocr page processed",
+                        extra={
+                            "task_name": "ocr",
+                            "stage": "predict",
+                            "pdf_id": pdf_id,
+                            "pdf": pdf_path,
+                            "pages_processed": pages_processed,
+                            "blocks_so_far": len(pdf_blocks),
+                            "elapsed_s": round(time.monotonic() - t0, 2),
+                        },
+                    )
+            ocr_res = OcrExtractResponse(source=source, blocks=pdf_blocks)
+            fallback_used = False
     except Exception as e:
+        if not allow_fallback:
+            logger.error(
+                "ocr predict failed",
+                extra={
+                    "task_name": "ocr",
+                    "stage": "predict",
+                    "pdf_id": pdf_id,
+                    "pdf": pdf_path,
+                    "error": str(e),
+                    "allow_pdf_text_fallback": allow_fallback,
+                },
+                exc_info=True,
+            )
+            raise
         logger.warning(
             "ocr predict failed, using pdf text fallback",
             extra={
@@ -123,6 +173,7 @@ def _ocr_worker_run(
                 "pdf_id": pdf_id,
                 "pdf": pdf_path,
                 "error": str(e),
+                "allow_pdf_text_fallback": allow_fallback,
             },
             exc_info=True,
         )
@@ -147,6 +198,73 @@ def _ocr_worker_run(
         },
     )
     return payload, n_blocks, pages_processed, fallback_used, elapsed
+
+
+def _pdf_text_worker_run(
+    pdf_path: str, config_path: str | None = None, pdf_id: int | None = None
+) -> tuple[dict[str, Any], int, int, bool, float]:
+    """Extract native PDF text blocks without loading OCR models."""
+    t0 = time.monotonic()
+    logger = logging.getLogger("modora.preprocess.pdf_text_worker")
+    settings = Settings.load(config_path)
+    empty_policy = str(getattr(settings, "pdf_text_empty_policy", "warn") or "warn")
+
+    logger.info(
+        "pdf_text extract started",
+        extra={
+            "task_name": "pdf_text",
+            "stage": "extract",
+            "pdf_id": pdf_id,
+            "pdf": pdf_path,
+        },
+    )
+    ocr_res = extract_pdf_blocks(pdf_path)
+    payload = pydantic_dump(ocr_res)
+    blocks = payload.get("blocks") if isinstance(payload, dict) else None
+    n_blocks = len(blocks) if isinstance(blocks, list) else 0
+
+    pages_processed = 0
+    try:
+        import fitz
+
+        doc = fitz.open(pdf_path)
+        try:
+            pages_processed = len(doc)
+        finally:
+            doc.close()
+    except Exception:
+        pages_processed = 0
+
+    if n_blocks == 0:
+        message = f"PDF text extraction produced no blocks: {pdf_path}"
+        if empty_policy == "fail":
+            raise RuntimeError(message)
+        if empty_policy == "warn":
+            logger.warning(
+                message,
+                extra={
+                    "task_name": "pdf_text",
+                    "stage": "extract",
+                    "pdf_id": pdf_id,
+                    "pdf": pdf_path,
+                    "empty_policy": empty_policy,
+                },
+            )
+
+    elapsed = time.monotonic() - t0
+    logger.info(
+        "pdf_text extract finished",
+        extra={
+            "task_name": "pdf_text",
+            "stage": "extract",
+            "pdf_id": pdf_id,
+            "pdf": pdf_path,
+            "pages_processed": pages_processed,
+            "blocks": n_blocks,
+            "elapsed_s": round(elapsed, 2),
+        },
+    )
+    return payload, n_blocks, pages_processed, False, elapsed
 
 
 async def _run_get_components(
@@ -237,6 +355,13 @@ class PreprocessPipeline:
 
         self.cache_dir = str(getattr(args, "cache_dir", "cache"))
         self.component_workers = int(getattr(args, "component_workers", 8) or 1)
+        self.text_extract_workers = int(
+            getattr(args, "text_extract_workers", 0)
+            or getattr(settings, "text_extract_workers", 4)
+            or 4
+        )
+        self.text_extract_workers = max(1, self.text_extract_workers)
+        self.ocr_model = str(getattr(settings, "ocr_model", "") or "").lower()
         self.resume = bool(getattr(args, "resume", False)) and not bool(
             getattr(args, "overwrite", False)
         )
@@ -246,12 +371,15 @@ class PreprocessPipeline:
         self.done_count = 0
         self.failed_count = 0
         self.skipped_count = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
         self.pbar: tqdm | None = None
 
         # Concurrency control
         self.current_pool: futures.ProcessPoolExecutor | None = None
         self.pool_lock = asyncio.Lock()
         self.submit_sem = asyncio.Semaphore(self.component_workers)
+        self.text_extract_sem = asyncio.Semaphore(self.text_extract_workers)
         self.co_tasks: dict[asyncio.Task, PreprocessJob] = {}
 
     def _tick(self, is_fail: bool = False, is_skip: bool = False) -> None:
@@ -286,16 +414,19 @@ class PreprocessPipeline:
             return []
 
         os.makedirs(self.cache_dir, exist_ok=True)
-        self.jobs = [
-            PreprocessJob(
-                idx=i,
-                pdf_path=str(pdf_path),
-                out_dir=os.path.join(self.cache_dir, str(i)),
-                res_path=os.path.join(self.cache_dir, str(i), "res.json"),
-                co_path=os.path.join(self.cache_dir, str(i), "co.json"),
+        self.jobs = []
+        for pdf_path in pdf_paths:
+            cache_key = pdf_path.stem
+            out_dir = os.path.join(self.cache_dir, cache_key)
+            self.jobs.append(
+                PreprocessJob(
+                    idx=cache_key,
+                    pdf_path=str(pdf_path),
+                    out_dir=out_dir,
+                    res_path=os.path.join(out_dir, "res.json"),
+                    co_path=os.path.join(out_dir, "co.json"),
+                )
             )
-            for i, pdf_path in enumerate(pdf_paths, start=1)
-        ]
         self.total = len(self.jobs)
         return self.jobs
 
@@ -344,13 +475,14 @@ class PreprocessPipeline:
                 loop = asyncio.get_running_loop()
                 # Run OCR directly in the main process (using thread pool)
                 # to avoid CUDA initialization issues with fork.
+                worker = (
+                    _pdf_text_worker_run
+                    if self.ocr_model == "pdf_text"
+                    else _ocr_worker_run
+                )
                 payload, n_blocks, pages_processed, fallback_used, ocr_elapsed = (
                     await loop.run_in_executor(
-                        None,
-                        _ocr_worker_run,
-                        job.pdf_path,
-                        self.config_path,
-                        job.idx,
+                        None, worker, job.pdf_path, self.config_path, job.idx
                     )
                 )
                 await loop.run_in_executor(
@@ -473,7 +605,9 @@ class PreprocessPipeline:
             return
         job = self.co_tasks.pop(t)
         try:
-            blocks_n, body_n, elapsed = t.result()
+            blocks_n, body_n, elapsed, input_tokens, output_tokens = t.result()
+            self.input_tokens += input_tokens
+            self.output_tokens += output_tokens
             self.logger.info(
                 "get_component stage finished",
                 extra={
@@ -486,6 +620,8 @@ class PreprocessPipeline:
                     "co_path": job.co_path,
                     "co_size_bytes": _safe_size(job.co_path),
                     "elapsed_s": round(elapsed, 2),
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
                 },
             )
             self._tick()
@@ -527,6 +663,8 @@ class PreprocessPipeline:
                 "total": self.total,
                 "resume": self.resume,
                 "component_workers": self.component_workers,
+                "text_extract_workers": self.text_extract_workers,
+                "ocr_model": self.ocr_model,
                 "ocr_batch_size": getattr(self.args, "ocr_batch_size", None),
             },
         )
@@ -541,18 +679,26 @@ class PreprocessPipeline:
             refresh=False,
         )
 
-        # Preload OCR model in the main process.
-        ensure_ocr_model_loaded(self.settings, self.logger)
-
         cancelled = False
         try:
-            # Start all tasks in parallel.
-            ocr_tasks = []
-            for job in jobs:
-                ocr_tasks.append(asyncio.create_task(self._process_full_pipeline(job)))
+            if self.ocr_model == "pdf_text":
+                await self._run_pdf_text_jobs(jobs)
+            else:
+                # Preload OCR model before launching PDF jobs.
+                try:
+                    ensure_ocr_model_loaded(self.settings, self.logger)
+                except Exception as e:
+                    if not bool(getattr(self.settings, "allow_pdf_text_fallback", False)):
+                        self.logger.error(f"OCR model preload failed: {e}")
+                        raise
+                    self.logger.warning(
+                        f"OCR model preload failed, using PDF text fallback: {e}"
+                    )
 
-            if ocr_tasks:
-                await asyncio.gather(*ocr_tasks, return_exceptions=True)
+                # PaddleOCR/PPStructureV3 is not stable when the same process runs
+                # multiple PDF predictions concurrently on Windows CPU builds.
+                for job in jobs:
+                    await self._process_full_pipeline(job)
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -582,10 +728,52 @@ class PreprocessPipeline:
             task.add_done_callback(self._handle_task_done)
             await task
 
+    async def _process_pdf_text_pipeline(self, job: PreprocessJob) -> None:
+        """Process one PDF in pdf_text mode with bounded text extraction concurrency."""
+        async with self.text_extract_sem:
+            if self.pbar:
+                self.pbar.set_description(Path(job.pdf_path).name, refresh=False)
+            should_component = await self.run_ocr_stage(job)
+        if not should_component:
+            return
+
+        task = asyncio.create_task(self._submit_component_job(job))
+        self.co_tasks[task] = job
+        task.add_done_callback(self._handle_task_done)
+        await task
+
+    async def _run_pdf_text_jobs(self, jobs: list[PreprocessJob]) -> None:
+        """Run native PDF text extraction concurrently while keeping OCR models unused."""
+        self.logger.info(
+            "pdf_text preprocess concurrent pipeline started",
+            extra={
+                "task_name": "preprocess",
+                "stage": "pdf_text",
+                "total": len(jobs),
+                "text_extract_workers": self.text_extract_workers,
+                "component_workers": self.component_workers,
+            },
+        )
+        tasks = [asyncio.create_task(self._process_pdf_text_pipeline(job)) for job in jobs]
+        try:
+            for task in asyncio.as_completed(tasks):
+                await task
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+
 
 def _handle_preprocess_ocr_pipeline(
     args: argparse.Namespace, logger: logging.Logger
 ) -> int:
+    stats = run_preprocess_pipeline(args, logger)
+    return int(stats["return_code"])
+
+
+def run_preprocess_pipeline(
+    args: argparse.Namespace, logger: logging.Logger
+) -> dict[str, int | float]:
     """Entry point for the preprocessing pipeline.
 
     Args:
@@ -593,7 +781,7 @@ def _handle_preprocess_ocr_pipeline(
         logger: Logger instance.
 
     Returns:
-        The exit code of the pipeline.
+        Pipeline statistics, including exit code and token usage.
     """
     config_path = (getattr(args, "config", None) or "").strip() or None
     if config_path:
@@ -605,7 +793,7 @@ def _handle_preprocess_ocr_pipeline(
 
     settings = Settings.load(config_path)
     configure_logging(settings)
-    ensure_llm_local_loaded(settings, logger)
+    ensure_llm_local_loaded(settings, logger, config_path=config_path)
 
     try:
         if not getattr(args, "dataset", None):
@@ -624,8 +812,17 @@ def _handle_preprocess_ocr_pipeline(
                 "total": pipeline.total,
                 "failed": pipeline.failed_count,
                 "cache_dir": pipeline.cache_dir,
+                "input_tokens": pipeline.input_tokens,
+                "output_tokens": pipeline.output_tokens,
             },
         )
-        return result
+        return {
+            "return_code": result,
+            "total": pipeline.total,
+            "failed": pipeline.failed_count,
+            "skipped": pipeline.skipped_count,
+            "input_tokens": pipeline.input_tokens,
+            "output_tokens": pipeline.output_tokens,
+        }
     finally:
         shutdown_llm_local()

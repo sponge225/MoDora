@@ -31,10 +31,13 @@ logger = logging.getLogger("modora.api")
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     ensure_llm_local_loaded(settings, logger)
-    try:
-        ensure_ocr_model_loaded(settings, logger)
-    except Exception as e:
-        logger.warning(f"ocr model init failed: {e}")
+    if str(getattr(settings, "ocr_model", "") or "").lower() == "pdf_text":
+        logger.info("ocr model init skipped for pdf_text mode")
+    else:
+        try:
+            ensure_ocr_model_loaded(settings, logger)
+        except Exception as e:
+            logger.warning(f"ocr model init failed: {e}")
     try:
         yield
     finally:

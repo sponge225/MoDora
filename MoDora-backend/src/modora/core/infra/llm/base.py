@@ -121,6 +121,10 @@ class BaseAsyncLLMClient(ABC):
         """
         pass
 
+    async def aclose(self) -> None:
+        """Release async resources held by the client."""
+        return None
+
     async def generate_text(self, prompt: str) -> str:
         """Generate a plain text response using the model."""
         return await self._call_llm(prompt) or ""

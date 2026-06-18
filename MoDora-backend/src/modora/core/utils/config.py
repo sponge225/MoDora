@@ -5,7 +5,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-from modora.core.settings import LlmLocalInstance, Settings
+from modora.core.settings import LlmLocalInstance, Settings, _read_config
 
 ALLOWED_UI_SETTINGS_KEYS = {
     "ocr",
@@ -143,8 +143,7 @@ def load_ui_settings_from_config(
     if not cfg_path:
         return None
     try:
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = _read_config(cfg_path)
         if isinstance(data, dict) and isinstance(data.get("ui_settings"), dict):
             return data["ui_settings"]
     except Exception:

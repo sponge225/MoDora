@@ -6,7 +6,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import re
 from typing import Any
 from tqdm import tqdm
 
@@ -15,6 +14,7 @@ from modora.core.preprocess import build_tree_async
 from modora.core.domain.jobs import BuildTreeJob
 from modora.core.settings import Settings
 from modora.core.infra.llm import ensure_llm_local_loaded, shutdown_llm_local
+from modora.core.infra.llm.usage import track_token_usage
 from modora.core.utils import iter_pdf_paths
 
 
@@ -28,12 +28,12 @@ def register(sub: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--dataset",
         default=None,
-        help="Path to a directory containing <num>.pdf files",
+        help="Path to a directory containing PDF files",
     )
     p.add_argument(
         "--cache-dir",
         default=None,
-        help="Cache directory containing <num>/co.json",
+        help="Cache directory containing <pdf_stem>/co.json",
     )
     p.add_argument(
         "--concurrency",
@@ -85,13 +85,12 @@ def _build_jobs(
     jobs: list[BuildTreeJob] = []
     failed = 0
     for pdf_path in pdf_paths:
-        m = re.fullmatch(r"(\d+)", pdf_path.stem)
-        if not m:
-            pbar.update(1)
-            continue
-
-        num = int(m.group(1))
-        co_path = cache_dir / str(num) / "co.json"
+        cache_key = pdf_path.stem
+        co_path = cache_dir / cache_key / "co.json"
+        if not co_path.is_file() and cache_key.isdigit():
+            legacy_co_path = cache_dir / str(int(cache_key)) / "co.json"
+            if legacy_co_path.is_file():
+                co_path = legacy_co_path
         out_dir = co_path.parent
         title_path = out_dir / "title.json"
         tree_path = out_dir / "tree.json"
@@ -99,7 +98,7 @@ def _build_jobs(
         if not co_path.is_file():
             logger.error(
                 "co.json not found",
-                extra={"num": num, "pdf": str(pdf_path), "co": str(co_path)},
+                extra={"num": cache_key, "pdf": str(pdf_path), "co": str(co_path)},
             )
             failed += 1
             pbar.update(1)
@@ -107,7 +106,7 @@ def _build_jobs(
 
         jobs.append(
             BuildTreeJob(
-                num=num,
+                num=cache_key,
                 pdf_path=pdf_path,
                 co_path=co_path,
                 out_dir=out_dir,
@@ -120,7 +119,7 @@ def _build_jobs(
 
 async def _run_one_job(
     job: BuildTreeJob, sem: asyncio.Semaphore, logger: logging.Logger
-) -> bool:
+) -> tuple[bool, int, int]:
     """Run a single build-tree job.
 
     Loads co.json, builds the tree, extracts titles, and saves the results.
@@ -134,10 +133,15 @@ async def _run_one_job(
         True if the job completed successfully, False otherwise.
     """
     async with sem:
+        input_tokens = 0
+        output_tokens = 0
         try:
             cp = await asyncio.to_thread(ComponentPack.load_json, str(job.co_path))
             source = f"file:{str(job.pdf_path)}"
-            tree = await build_tree_async(cp, logger, source)
+            with track_token_usage() as usage:
+                tree = await build_tree_async(cp, logger, source)
+            input_tokens = usage.prompt_tokens
+            output_tokens = usage.completion_tokens
 
             # Extract and format title information
             titles: list[dict[str, Any]] = []
@@ -165,7 +169,7 @@ async def _run_one_job(
             )
             # Save tree structure
             await asyncio.to_thread(tree.save_json, str(job.tree_path))
-            return True
+            return True, input_tokens, output_tokens
         except Exception as e:
             logger.exception(
                 "build_tree failed",
@@ -178,12 +182,12 @@ async def _run_one_job(
                     "error": str(e),
                 },
             )
-            return False
+            return False, input_tokens, output_tokens
 
 
 async def _run_jobs(
     jobs: list[BuildTreeJob], concurrency: int, logger: logging.Logger, pbar: Any
-) -> tuple[int, int]:
+) -> tuple[int, int, int, int]:
     """Run build jobs in batches.
 
     Args:
@@ -199,41 +203,35 @@ async def _run_jobs(
     tasks = [asyncio.create_task(_run_one_job(job, sem, logger)) for job in jobs]
     ok = 0
     failed = 0
+    input_tokens = 0
+    output_tokens = 0
     for t in asyncio.as_completed(tasks):
-        if await t:
+        success, local_in, local_out = await t
+        input_tokens += local_in
+        output_tokens += local_out
+        if success:
             ok += 1
         else:
             failed += 1
         pbar.update(1)
-    return ok, failed
+    return ok, failed, input_tokens, output_tokens
 
 
-def _handle_build_tree(args: argparse.Namespace, logger: logging.Logger) -> int:
-    """Handler for the build-tree command.
-
-    Args:
-        args: Command-line arguments.
-        logger: Logger instance.
-
-    Returns:
-        Exit code (0 for success, non-zero for failure).
-    """
+def run_build_tree_pipeline(
+    args: argparse.Namespace, logger: logging.Logger
+) -> dict[str, int | float]:
     config_path = (getattr(args, "config", None) or "").strip() or None
     if config_path:
         os.environ["MODORA_CONFIG"] = config_path
 
     settings = Settings.load(config_path)
-    ensure_llm_local_loaded(settings, logger)
+    ensure_llm_local_loaded(settings, logger, config_path=config_path)
 
     try:
         dataset_value = str(getattr(args, "dataset", "") or "").strip()
         cache_value = str(getattr(args, "cache_dir", "") or "").strip()
-        dataset_dir = Path(
-            dataset_value or (settings.docs_dir or "")
-        ).resolve()
-        cache_dir = Path(
-            cache_value or (settings.cache_dir or "")
-        ).resolve()
+        dataset_dir = Path(dataset_value or (settings.docs_dir or "")).resolve()
+        cache_dir = Path(cache_value or (settings.cache_dir or "")).resolve()
 
         pdf_paths = list(iter_pdf_paths(dataset_dir))
 
@@ -257,6 +255,8 @@ def _handle_build_tree(args: argparse.Namespace, logger: logging.Logger) -> int:
         total = len(pdf_paths)
         ok = 0
         failed = 0
+        input_tokens = 0
+        output_tokens = 0
 
         concurrency = _resolve_concurrency(args, settings)
 
@@ -266,19 +266,48 @@ def _handle_build_tree(args: argparse.Namespace, logger: logging.Logger) -> int:
             failed += failed_jobs
 
             if jobs:
-                local_ok, local_failed = asyncio.run(
+                local_ok, local_failed, local_in, local_out = asyncio.run(
                     _run_jobs(jobs, concurrency, logger, pbar)
                 )
                 ok += local_ok
                 failed += local_failed
+                input_tokens += local_in
+                output_tokens += local_out
         finally:
             pbar.close()
 
-        report = {"total": total, "ok": ok, "failed": failed}
-        if failed:
-            logger.error("build-tree finished with failures", extra=report)
-            return 2
-        logger.info("build-tree finished", extra=report)
-        return 0
+        return {
+            "return_code": 2 if failed else 0,
+            "total": total,
+            "ok": ok,
+            "failed": failed,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        }
     finally:
         shutdown_llm_local()
+
+
+def _handle_build_tree(args: argparse.Namespace, logger: logging.Logger) -> int:
+    """Handler for the build-tree command.
+
+    Args:
+        args: Command-line arguments.
+        logger: Logger instance.
+
+    Returns:
+        Exit code (0 for success, non-zero for failure).
+    """
+    stats = run_build_tree_pipeline(args, logger)
+    report = {
+        "total": stats["total"],
+        "ok": stats["ok"],
+        "failed": stats["failed"],
+        "input_tokens": stats["input_tokens"],
+        "output_tokens": stats["output_tokens"],
+    }
+    if stats["return_code"]:
+        logger.error("build-tree finished with failures", extra=report)
+        return int(stats["return_code"])
+    logger.info("build-tree finished", extra=report)
+    return 0
