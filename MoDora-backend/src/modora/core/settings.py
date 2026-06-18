@@ -208,12 +208,14 @@ class Settings:
     model_instances: dict[str, ModelInstance] = field(default_factory=dict)
 
     llm_local_startup_timeout_s: float = 600.0
-    remote_llm_max_concurrency: int | None = 2
+    remote_llm_max_concurrency: int | None = 10
     remote_llm_per_query_concurrency: int | None = 1
-    remote_llm_max_attempts: int = 4
-    remote_llm_base_delay_s: float = 1.0
+    remote_llm_max_attempts: int = 8
+    remote_llm_base_delay_s: float = 4.0
     remote_llm_max_delay_s: float = 30.0
     query_trace_logging: bool = True
+    disable_visual_llm: bool = False
+    strip_llm_images: bool = False
 
     ocr_model: str = "ppstructure"
     ocr_device: str = "gpu:7"
@@ -397,6 +399,14 @@ class Settings:
         query_trace_logging = _coerce_bool(
             pick("query_trace_logging", True), default=True
         )
+        disable_visual_llm = _coerce_bool(
+            pick("disable_visual_llm", False), default=False
+        )
+        has_strip_llm_images, strip_llm_images_value = pick_raw("strip_llm_images")
+        strip_llm_images = _coerce_bool(
+            strip_llm_images_value if has_strip_llm_images else disable_visual_llm,
+            default=False,
+        )
 
         repo_root = Path(__file__).resolve().parents[4]
         default_docs = str(repo_root / "datasets" / "MMDA")
@@ -441,6 +451,8 @@ class Settings:
             remote_llm_base_delay_s=remote_llm_base_delay_s,
             remote_llm_max_delay_s=remote_llm_max_delay_s,
             query_trace_logging=query_trace_logging,
+            disable_visual_llm=disable_visual_llm,
+            strip_llm_images=strip_llm_images,
             ocr_model=ocr_model,
             ocr_device=ocr_device,
             ocr_lang=ocr_lang,

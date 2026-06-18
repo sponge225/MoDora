@@ -16,6 +16,7 @@ from modora.core.settings import Settings
 from modora.core.infra.llm import ensure_llm_local_loaded, shutdown_llm_local
 from modora.core.infra.llm.usage import track_token_usage
 from modora.core.utils import iter_pdf_paths
+from modora.core.utils.config import load_ui_settings_from_config
 
 
 def register(sub: argparse._SubParsersAction) -> None:
@@ -118,7 +119,11 @@ def _build_jobs(
 
 
 async def _run_one_job(
-    job: BuildTreeJob, sem: asyncio.Semaphore, logger: logging.Logger
+    job: BuildTreeJob,
+    sem: asyncio.Semaphore,
+    logger: logging.Logger,
+    settings: Settings,
+    config: dict[str, Any] | None,
 ) -> tuple[bool, int, int]:
     """Run a single build-tree job.
 
@@ -139,7 +144,9 @@ async def _run_one_job(
             cp = await asyncio.to_thread(ComponentPack.load_json, str(job.co_path))
             source = f"file:{str(job.pdf_path)}"
             with track_token_usage() as usage:
-                tree = await build_tree_async(cp, logger, source)
+                tree = await build_tree_async(
+                    cp, logger, source, settings=settings, config=config
+                )
             input_tokens = usage.prompt_tokens
             output_tokens = usage.completion_tokens
 
@@ -186,7 +193,12 @@ async def _run_one_job(
 
 
 async def _run_jobs(
-    jobs: list[BuildTreeJob], concurrency: int, logger: logging.Logger, pbar: Any
+    jobs: list[BuildTreeJob],
+    concurrency: int,
+    logger: logging.Logger,
+    pbar: Any,
+    settings: Settings,
+    config: dict[str, Any] | None,
 ) -> tuple[int, int, int, int]:
     """Run build jobs in batches.
 
@@ -200,7 +212,10 @@ async def _run_jobs(
         A tuple containing the number of successful and failed jobs.
     """
     sem = asyncio.Semaphore(concurrency)
-    tasks = [asyncio.create_task(_run_one_job(job, sem, logger)) for job in jobs]
+    tasks = [
+        asyncio.create_task(_run_one_job(job, sem, logger, settings, config))
+        for job in jobs
+    ]
     ok = 0
     failed = 0
     input_tokens = 0
@@ -225,6 +240,7 @@ def run_build_tree_pipeline(
         os.environ["MODORA_CONFIG"] = config_path
 
     settings = Settings.load(config_path)
+    ui_settings = load_ui_settings_from_config(config_path)
     ensure_llm_local_loaded(settings, logger, config_path=config_path)
 
     try:
@@ -267,7 +283,7 @@ def run_build_tree_pipeline(
 
             if jobs:
                 local_ok, local_failed, local_in, local_out = asyncio.run(
-                    _run_jobs(jobs, concurrency, logger, pbar)
+                    _run_jobs(jobs, concurrency, logger, pbar, settings, ui_settings)
                 )
                 ok += local_ok
                 failed += local_failed

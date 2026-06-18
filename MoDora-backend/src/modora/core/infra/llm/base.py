@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 from abc import ABC, abstractmethod
@@ -245,6 +246,13 @@ class BaseAsyncLLMClient(ABC):
         title = "Default Title"
         metadata = "Default Metadata"
         content = "Default Content"
+
+        if getattr(self.settings, "strip_llm_images", False):
+            logging.getLogger(__name__).info(
+                "visual annotation LLM skipped because strip_llm_images=true "
+                f"(type={cp_type})"
+            )
+            return title, metadata, content
 
         # Retry logic (up to 3 times)
         for _ in range(3):

@@ -327,6 +327,7 @@ class AsyncRemoteLLMClient(BaseAsyncLLMClient):
             )
             return ""
 
+        logger = logging.getLogger(__name__)
         messages = [
             {
                 "role": "user",
@@ -336,35 +337,42 @@ class AsyncRemoteLLMClient(BaseAsyncLLMClient):
             }
         ]
 
+        image_count = 0
         if base64_image:
             if isinstance(base64_image, str):
                 base64_image = [base64_image]
 
-            for img in base64_image:
-                # Only process if img looks like Base64 (no spaces and sufficient length)
-                if isinstance(img, str) and len(img) > 100 and " " not in img:
-                    img = img.strip()
-                    padding = len(img) % 4
-                    if padding > 0:
-                        img += "=" * (4 - padding)
-
-                    messages[0]["content"].append(
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{img}"},
-                        }
+            if getattr(self.settings, "strip_llm_images", False):
+                valid_image_count = sum(
+                    1
+                    for img in base64_image
+                    if isinstance(img, str) and len(img) > 100 and " " not in img
+                )
+                if valid_image_count:
+                    logger.info(
+                        "LLM image input stripped before remote request "
+                        f"(images={valid_image_count}, model={self.model}, "
+                        f"instance_id={self.instance_id})"
                     )
+            else:
+                for img in base64_image:
+                    # Only process if img looks like Base64 (no spaces and sufficient length)
+                    if isinstance(img, str) and len(img) > 100 and " " not in img:
+                        img = img.strip()
+                        padding = len(img) % 4
+                        if padding > 0:
+                            img += "=" * (4 - padding)
 
-        logger = logging.getLogger(__name__)
+                        messages[0]["content"].append(
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{img}"},
+                            }
+                        )
+                        image_count += 1
+
         last_error: Exception | None = None
         request_id = f"{id(self):x}-{random.randrange(16**6):06x}"
-        image_count = (
-            0
-            if not base64_image
-            else len(base64_image)
-            if isinstance(base64_image, list)
-            else 1
-        )
         prompt_chars = len(prompt or "")
         _inc_timing("calls")
         _inc_timing("prompt_chars", prompt_chars)
@@ -383,6 +391,12 @@ class AsyncRemoteLLMClient(BaseAsyncLLMClient):
                 content = response.choices[0].message.content or ""
                 usage = usage_from_response(response)
                 if usage is None:
+                    logger.warning(
+                        "Token usage missing from remote LLM API response; "
+                        "using estimated token counts "
+                        f"(query_id={_query_llm_id.get()}, request_id={request_id}, "
+                        f"model={self.model})"
+                    )
                     add_usage(estimate_text_tokens(prompt), estimate_text_tokens(content))
                 else:
                     add_usage(*usage)

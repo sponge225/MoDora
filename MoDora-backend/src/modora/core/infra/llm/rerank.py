@@ -51,6 +51,11 @@ class AsyncRerankClient:
         data = await _post_json(url, payload=payload, headers=headers, timeout=30.0)
         usage = usage_from_response(data)
         if usage is None:
+            logger.warning(
+                "Token usage missing from rerank API response; "
+                "using estimated input token count "
+                f"(model={self.rerank_model_name}, documents={len(documents)})"
+            )
             add_usage(
                 estimate_text_tokens(query)
                 + sum(estimate_text_tokens(doc) for doc in documents),

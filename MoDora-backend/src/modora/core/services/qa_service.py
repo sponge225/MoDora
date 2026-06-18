@@ -378,10 +378,13 @@ class QAService:
 
                 if trace_enabled:
                     logger.info(
-                        f"Reasoning with {len(result.text_map)} text segments and {len(images)} images",
+                        "Reasoning with "
+                        f"{len(result.text_map)} text segments and "
+                        f"{len(images)} images",
                         extra={
                             "text_keys": list(result.text_map.keys()),
                             "locations_count": len(result.locations),
+                            "mode": "multimodal",
                         },
                     )
 

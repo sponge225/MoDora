@@ -47,6 +47,11 @@ class AsyncEmbeddingClient:
 
             usage = usage_from_response(data)
             if usage is None:
+                logger.warning(
+                    "Token usage missing from embedding API response; "
+                    "using estimated input token count "
+                    f"(model={self.embedding_model_name}, inputs={len(text)})"
+                )
                 add_usage(sum(estimate_text_tokens(item) for item in text), 0)
             else:
                 add_usage(*usage)

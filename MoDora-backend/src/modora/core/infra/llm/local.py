@@ -71,7 +71,11 @@ class AsyncLocalLLMClient(BaseAsyncLLMClient):
             return idx
 
     def _create_messages(
-        self, prompt: str, base64_image: str | list[str] | None = None
+        self,
+        prompt: str,
+        base64_image: str | list[str] | None = None,
+        *,
+        model: str | None = None,
     ) -> list[dict[str, Any]]:
         """Build message list in OpenAI format."""
         messages = [
@@ -86,20 +90,33 @@ class AsyncLocalLLMClient(BaseAsyncLLMClient):
             if isinstance(base64_image, str):
                 base64_image = [base64_image]
 
-            for img in base64_image:
-                # Only process if img looks like Base64 (no spaces and sufficient length)
-                if isinstance(img, str) and len(img) > 100 and " " not in img:
-                    img = img.strip()
-                    padding = len(img) % 4
-                    if padding > 0:
-                        img += "=" * (4 - padding)
-
-                    messages[0]["content"].append(
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{img}"},
-                        }
+            if getattr(self.settings, "strip_llm_images", False):
+                valid_image_count = sum(
+                    1
+                    for img in base64_image
+                    if isinstance(img, str) and len(img) > 100 and " " not in img
+                )
+                if valid_image_count:
+                    self._logger.info(
+                        "LLM image input stripped before local request "
+                        f"(images={valid_image_count}, model={model}, "
+                        f"instance_id={self.instance_id})"
                     )
+            else:
+                for img in base64_image:
+                    # Only process if img looks like Base64 (no spaces and sufficient length)
+                    if isinstance(img, str) and len(img) > 100 and " " not in img:
+                        img = img.strip()
+                        padding = len(img) % 4
+                        if padding > 0:
+                            img += "=" * (4 - padding)
+
+                        messages[0]["content"].append(
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{img}"},
+                            }
+                        )
         return messages
 
     async def _call_llm(
@@ -136,7 +153,7 @@ class AsyncLocalLLMClient(BaseAsyncLLMClient):
         )
         base_urls = self._list_base_urls()
         start = self._get_next_start_index(len(base_urls))
-        messages = self._create_messages(prompt, base64_image)
+        messages = self._create_messages(prompt, base64_image, model=model)
 
         api_key = "sk-no-key"
         if self.instance_id:
@@ -157,6 +174,12 @@ class AsyncLocalLLMClient(BaseAsyncLLMClient):
                 content = response.choices[0].message.content or ""
                 usage = usage_from_response(response)
                 if usage is None:
+                    logging.getLogger(__name__).warning(
+                        "Token usage missing from local LLM API response; "
+                        "using estimated token counts "
+                        f"(instance_id={self.instance_id}, model={model}, "
+                        f"base_url={base_url})"
+                    )
                     add_usage(
                         estimate_text_tokens(prompt),
                         estimate_text_tokens(content),
