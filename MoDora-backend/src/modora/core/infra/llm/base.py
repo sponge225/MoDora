@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 from abc import ABC, abstractmethod
@@ -22,6 +23,7 @@ from modora.core.prompts import (
     check_answer_prompt,
     whole_reasoning_prompt,
     image_reasoning_prompt,
+    retrieved_reasoning_prompt,
     rerank_prompt,
     evaluation_prompt,
     TREE_RECOMPOSE_PROMPT
@@ -76,7 +78,11 @@ def _normalize_endpoint(base_url: str, endpoint: str) -> str:
 def _build_headers(api_key: str | None) -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
     if api_key:
-        headers["Authorization"] = api_key
+        token = api_key.strip()
+        if token.lower().startswith("bearer "):
+            headers["Authorization"] = token
+        else:
+            headers["Authorization"] = f"Bearer {token}"
     return headers
 
 
@@ -110,6 +116,18 @@ class BaseAsyncLLMClient(ABC):
         self.settings = settings or Settings.load()
         self.instance_id = instance_id
 
+    def _strip_visual_input_if_needed(
+        self, base64_image: str | list[str] | None, call_name: str
+    ) -> str | list[str] | None:
+        """Drop visual payloads when the run is configured for text-only LLMs."""
+        if base64_image and bool(getattr(self.settings, "text_only_mode", False)):
+            logging.getLogger(__name__).warning(
+                "visual payload stripped in text_only_mode "
+                f"(call={call_name}, instance_id={self.instance_id})"
+            )
+            return None
+        return base64_image
+
     @abstractmethod
     async def _call_llm(
         self, prompt: str, base64_image: str | list[str] | None = None
@@ -132,7 +150,8 @@ class BaseAsyncLLMClient(ABC):
     async def generate_levels(self, title_list: list[str], base64_image: str) -> str:
         """Generate a hierarchical title structure."""
         prompt = level_title_prompt.format(raw_list=title_list)
-        return await self._call_llm(prompt, base64_image) or ""
+        image = self._strip_visual_input_if_needed(base64_image, "generate_levels")
+        return await self._call_llm(prompt, image) or ""
 
     async def generate_metadata(self, data: str, num: int) -> str:
         """Generate a specified number of metadata tags for the given data."""
@@ -172,8 +191,14 @@ class BaseAsyncLLMClient(ABC):
         self, data: str, query: str, base64_image: str | list[str]
     ) -> bool:
         """Determine if the current multimodal node (text + image) is relevant to the query."""
+        if (
+            bool(getattr(self.settings, "text_only_mode", False))
+            or not bool(getattr(self.settings, "visual_relevance_check", True))
+        ):
+            return await self.check_node(data, query)
         prompt = check_node_prompt2.format(data=data, query=query)
-        res = await self._call_llm(prompt, base64_image)
+        image = self._strip_visual_input_if_needed(base64_image, "check_node_mm")
+        res = await self._call_llm(prompt, image)
         return _bool_string(res)
 
     async def rerank_score(self, query: str, passage: str) -> float:
@@ -197,16 +222,26 @@ class BaseAsyncLLMClient(ABC):
         self, query: str, schema: str, evidence: str, images: list[str] | None = None
     ) -> str:
         """Perform multimodal reasoning based on the retrieved evidence and images."""
+        if (
+            bool(getattr(self.settings, "text_only_mode", False))
+            or not bool(getattr(self.settings, "visual_reasoning", True))
+        ):
+            prompt = retrieved_reasoning_prompt.format(
+                query=query, schema=schema, evidence=evidence
+            )
+            return await self._call_llm(prompt)
         prompt = image_reasoning_prompt.format(
             query=query, schema=schema, evidence=evidence
         )
-        return await self._call_llm(prompt, base64_image=images)
+        image = self._strip_visual_input_if_needed(images, "reason_retrieved")
+        return await self._call_llm(prompt, base64_image=image)
 
     async def reason_whole(
         self, query: str, data: str, image: str | None = None
     ) -> str:
         """Perform whole document reasoning based on the query and data."""
         prompt = whole_reasoning_prompt.format(query=query, data=data)
+        image = self._strip_visual_input_if_needed(image, "reason_whole")
         return await self._call_llm(prompt, base64_image=image)
 
     async def recompose_tree(self, schema: dict[str, Any], query: str) -> dict[str, Any]:
@@ -248,7 +283,10 @@ class BaseAsyncLLMClient(ABC):
 
         # Retry logic (up to 3 times)
         for _ in range(3):
-            text = await self._call_llm(prompt, base64_image) or ""
+            image = self._strip_visual_input_if_needed(
+                base64_image, "generate_annotation_async"
+            )
+            text = await self._call_llm(prompt, image) or ""
             m = pattern.search(text)
             if m:
                 title = m.group(1).strip() or title

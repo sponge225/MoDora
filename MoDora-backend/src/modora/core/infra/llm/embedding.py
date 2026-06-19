@@ -23,6 +23,10 @@ class AsyncEmbeddingClient:
             self.settings.embedding_model_name or "text-embedding-3-large"
         )
 
+    def _uses_multimodal_endpoint(self) -> bool:
+        model = (self.embedding_model_name or "").lower()
+        return "embedding-vision" in model or "multimodal" in model
+
     async def embed(self, text: Union[str, List[str]]) -> List[List[float]]:
         if isinstance(text, str):
             text = [text]
@@ -32,15 +36,41 @@ class AsyncEmbeddingClient:
         if not self.embedding_api_key:
             raise ValueError("Embedding API key not configured")
 
-        url = _normalize_endpoint(self.embedding_api_base, "embeddings")
         headers = _build_headers(self.embedding_api_key)
 
-        payload = {
-            "model": self.embedding_model_name,
-            "input": text,
-        }
-
         try:
+            if self._uses_multimodal_endpoint():
+                url = _normalize_endpoint(
+                    self.embedding_api_base, "embeddings/multimodal"
+                )
+                embeddings: List[List[float]] = []
+                for item in text:
+                    payload = {
+                        "model": self.embedding_model_name,
+                        "input": [{"type": "text", "text": item}],
+                    }
+                    data = await _post_json(
+                        url, payload=payload, headers=headers, timeout=60.0
+                    )
+                    embedding = (
+                        data.get("data", {}).get("embedding")
+                        if isinstance(data.get("data"), dict)
+                        else None
+                    )
+                    if not isinstance(embedding, list):
+                        raise ValueError(
+                            f"Unexpected multimodal embedding API response format: {data}"
+                        )
+                    embeddings.append(embedding)
+
+                add_usage(sum(estimate_text_tokens(item) for item in text), 0)
+                return embeddings
+
+            url = _normalize_endpoint(self.embedding_api_base, "embeddings")
+            payload = {
+                "model": self.embedding_model_name,
+                "input": text,
+            }
             data = await _post_json(url, payload=payload, headers=headers, timeout=60.0)
             if "data" not in data:
                 raise ValueError(f"Unexpected embedding API response format: {data}")

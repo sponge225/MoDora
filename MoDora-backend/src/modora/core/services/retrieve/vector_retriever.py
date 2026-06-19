@@ -1,5 +1,8 @@
 import hashlib
 import logging
+from pathlib import Path
+import threading
+from typing import Any
 
 import chromadb
 from chromadb.config import Settings as ChromaSettings
@@ -12,6 +15,9 @@ logger = logging.getLogger(__name__)
 
 
 class VectorRetriever:
+    _client_lock = threading.Lock()
+    _persistent_clients: dict[str, Any] = {}
+
     def __init__(
         self,
         settings: Settings | None = None,
@@ -23,19 +29,35 @@ class VectorRetriever:
     ):
         self.settings = settings or Settings.load()
         self.embedding_client = AsyncLLMFactory.create_embedding(self.settings)
-        self.rerank_client = AsyncLLMFactory.create_rerank(self.settings)
+        self.rerank_client = (
+            AsyncLLMFactory.create_rerank(self.settings)
+            if self.settings.enable_rerank
+            else None
+        )
         self.top_k = top_k
         self.min_score = min_score
         self.max_workers = max_workers
         if self.settings.chroma_persist_path:
-            self.chroma_client = chromadb.PersistentClient(
-                path=self.settings.chroma_persist_path,
-                settings=ChromaSettings(anonymized_telemetry=False),
+            self.chroma_client = self._persistent_client(
+                self.settings.chroma_persist_path
             )
         else:
             self.chroma_client = chromadb.Client(
                 ChromaSettings(anonymized_telemetry=False)
             )
+
+    @classmethod
+    def _persistent_client(cls, path: str) -> Any:
+        persist_path = str(Path(path).expanduser().resolve())
+        with cls._client_lock:
+            client = cls._persistent_clients.get(persist_path)
+            if client is None:
+                client = chromadb.PersistentClient(
+                    path=persist_path,
+                    settings=ChromaSettings(anonymized_telemetry=False),
+                )
+                cls._persistent_clients[persist_path] = client
+            return client
 
     async def retrieve(
         self,
@@ -145,9 +167,12 @@ class VectorRetriever:
             return result
 
         scored.sort(key=lambda x: x[0], reverse=True)
-        rerank_candidates = scored[: self.top_k * 3]
-        logger.info(f"Reranking {len(rerank_candidates)} candidates...")
-        reranked = await self._rerank(query, rerank_candidates)
+        if self.rerank_client is None:
+            reranked = scored
+        else:
+            rerank_candidates = scored[: self.top_k * 3]
+            logger.info(f"Reranking {len(rerank_candidates)} candidates...")
+            reranked = await self._rerank(query, rerank_candidates)
         final_candidates = reranked[: self.top_k]
         logger.info(
             f"Vector retrieval finished. Found {len(final_candidates)} relevant docs."
@@ -176,6 +201,8 @@ class VectorRetriever:
         self, query: str, candidates: list[tuple[float, str, CCTreeNode]]
     ) -> list[tuple[float, str, CCTreeNode]]:
         if not candidates:
+            return candidates
+        if self.rerank_client is None:
             return candidates
 
         documents: list[str] = []

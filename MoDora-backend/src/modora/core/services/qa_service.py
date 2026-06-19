@@ -353,13 +353,17 @@ class QAService:
                     key = (fn, loc.page)
                     retriever_by_key.setdefault(key, set()).add(retriever)
 
+        visual_reasoning = bool(getattr(self.settings, "visual_reasoning", True))
         try:
             if result.locations or result.text_map:
                 # Crop images based on precise locations
                 stage_t0 = time.monotonic()
-                images = self.cropper.crop_image(
-                    source_path, result.locations, file_names=file_names
-                )
+                if visual_reasoning:
+                    images = self.cropper.crop_image(
+                        source_path, result.locations, file_names=file_names
+                    )
+                else:
+                    images = []
                 raw_elapsed_s = time.monotonic() - stage_t0
                 timing["crop_images_s"] = raw_elapsed_s
                 elapsed_s = round(raw_elapsed_s, 2)
@@ -433,7 +437,27 @@ class QAService:
         if not answer_ok:
             trace.append({"step": "fallback", "reason": "verification_failed"})
             # Fallback to whole-page reasoning (multi-document mode does not support whole-page fallback yet, or only for the first document)
-            if isinstance(source_path, str):
+            if not visual_reasoning:
+                stage_t0 = time.monotonic()
+                clean_tree_data = tree.get_clean_structure()
+                answer = await self.remote_llm.reason_whole(
+                    query=query, data=str(clean_tree_data), image=None
+                )
+                raw_elapsed_s = time.monotonic() - stage_t0
+                timing["reason_whole_s"] = raw_elapsed_s
+                elapsed_s = round(raw_elapsed_s, 2)
+                if trace_enabled:
+                    logger.info(
+                        "qa stage finished "
+                        f"(stage=reason_whole_text_only, elapsed_s={elapsed_s}, "
+                        f"answer_chars={len(answer or '')})",
+                        extra={
+                            "stage": "reason_whole_text_only",
+                            "elapsed_s": elapsed_s,
+                            "answer_chars": len(answer or ""),
+                        },
+                    )
+            elif isinstance(source_path, str):
                 stage_t0 = time.monotonic()
                 whole_doc = self.cropper.pdf_to_base64(source_path)
                 clean_tree_data = tree.get_clean_structure()

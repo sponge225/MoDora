@@ -109,6 +109,7 @@ class AsyncLocalLLMClient(BaseAsyncLLMClient):
 
         Supports multi-instance round-robin and external API compatibility.
         """
+        base64_image = self._strip_visual_input_if_needed(base64_image, "_call_llm")
         model = None
         if self.instance_id:
             instance = self.settings.resolve_model_instance(self.instance_id)

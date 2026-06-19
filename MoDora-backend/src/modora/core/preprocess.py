@@ -46,6 +46,10 @@ async def get_components_async(
 
     # 2. Enrichment
     base_settings = settings or Settings.load()
+    if not bool(getattr(base_settings, "enrich_non_text_components", True)):
+        logger.info("non-text enrichment skipped (text_only_mode)")
+        return co_pack
+
     enrich_settings, _, enrich_instance_id, _ = settings_from_ui_payload(
         base_settings, config, module_key="enrichment"
     )

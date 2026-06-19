@@ -137,7 +137,7 @@ You only need to output a short and concise answer. Do not add any explanations 
 
 retrieved_reasoning_prompt = """
 ### Instruction
-Now we have a query and a document. Given the document schema, the textual evidence pieces retrieved from it and the visual image of their corresponding areas, please return a short and concise answer to the query.
+Now we have a query and a document. Given the document schema and the textual evidence pieces retrieved from it, please return a short and concise answer to the query.
 
 ### Query
 {query}
@@ -154,7 +154,7 @@ You only need to output a short and concise answer. Do not add any explanations 
 
 whole_reasoning_prompt = """
 ### Instruction
-Now we have a query, please answer it based on the given visual pages and tree format of a document. Return a short and concise answer.
+Now we have a query, please answer it based on the given document tree. If visual pages are provided by the caller, you may use them as additional evidence. Return a short and concise answer.
 
 ### Query
 {query}

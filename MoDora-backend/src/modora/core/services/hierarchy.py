@@ -53,6 +53,14 @@ class AsyncLevelGenerator:
         if not located:
             return cp
 
+        if not bool(getattr(config, "visual_level_generation", True)):
+            logger.info("visual level generation skipped (text_only_mode)")
+            for co in located:
+                co.title_level = self._get_title_level(co.title or "") or int(
+                    getattr(co, "title_level", 1) or 1
+                )
+            return cp
+
         # Prepare the list of titles to be processed and their corresponding location information
         title_list = [co.title for co in located]
         title_bbox_list = [co.location[0] for co in located]

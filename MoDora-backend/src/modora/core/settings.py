@@ -206,6 +206,7 @@ class Settings:
     rerank_model_name: str | None = None
 
     model_instances: dict[str, ModelInstance] = field(default_factory=dict)
+    default_qa_model_instance: str | None = None
 
     llm_local_startup_timeout_s: float = 600.0
     remote_llm_max_concurrency: int | None = 2
@@ -214,6 +215,11 @@ class Settings:
     remote_llm_base_delay_s: float = 1.0
     remote_llm_max_delay_s: float = 30.0
     query_trace_logging: bool = True
+    text_only_mode: bool = False
+    enrich_non_text_components: bool = True
+    visual_level_generation: bool = True
+    visual_relevance_check: bool = True
+    visual_reasoning: bool = True
 
     ocr_model: str = "ppstructure"
     ocr_device: str = "gpu:7"
@@ -227,6 +233,7 @@ class Settings:
     pdf_text_empty_policy: str = "warn"
 
     enable_vector_search: bool = True
+    enable_rerank: bool = True
 
     def resolve_model_instance(self, inst_id: str) -> ModelInstance | None:
         """Resolves a model instance by its ID."""
@@ -344,6 +351,9 @@ class Settings:
                     port=port,
                     device=device,
         )
+        default_qa_model_instance = _clean_str(
+            pick("default_qa_model_instance", None)
+        )
 
         llm_local_startup_timeout_s = float(pick("llm_local_startup_timeout_s", 600.0))
         has_global_limit, global_limit_value = pick_raw("remote_llm_max_concurrency")
@@ -397,6 +407,26 @@ class Settings:
         query_trace_logging = _coerce_bool(
             pick("query_trace_logging", True), default=True
         )
+        text_only_mode = _coerce_bool(
+            pick("text_only_mode", False), default=False
+        )
+        enrich_non_text_components = _coerce_bool(
+            pick("enrich_non_text_components", True), default=True
+        )
+        visual_level_generation = _coerce_bool(
+            pick("visual_level_generation", True), default=True
+        )
+        visual_relevance_check = _coerce_bool(
+            pick("visual_relevance_check", True), default=True
+        )
+        visual_reasoning = _coerce_bool(
+            pick("visual_reasoning", True), default=True
+        )
+        if text_only_mode:
+            enrich_non_text_components = False
+            visual_level_generation = False
+            visual_relevance_check = False
+            visual_reasoning = False
 
         repo_root = Path(__file__).resolve().parents[4]
         default_docs = str(repo_root / "datasets" / "MMDA")
@@ -434,6 +464,7 @@ class Settings:
             rerank_api_key=rerank_api_key,
             rerank_model_name=rerank_model_name,
             model_instances=model_instances,
+            default_qa_model_instance=default_qa_model_instance,
             llm_local_startup_timeout_s=llm_local_startup_timeout_s,
             remote_llm_max_concurrency=remote_llm_max_concurrency,
             remote_llm_per_query_concurrency=remote_llm_per_query_concurrency,
@@ -441,6 +472,11 @@ class Settings:
             remote_llm_base_delay_s=remote_llm_base_delay_s,
             remote_llm_max_delay_s=remote_llm_max_delay_s,
             query_trace_logging=query_trace_logging,
+            text_only_mode=text_only_mode,
+            enrich_non_text_components=enrich_non_text_components,
+            visual_level_generation=visual_level_generation,
+            visual_relevance_check=visual_relevance_check,
+            visual_reasoning=visual_reasoning,
             ocr_model=ocr_model,
             ocr_device=ocr_device,
             ocr_lang=ocr_lang,
@@ -452,4 +488,5 @@ class Settings:
             text_extract_workers=text_extract_workers,
             pdf_text_empty_policy=pdf_text_empty_policy,
             enable_vector_search=enable_vector_search,
+            enable_rerank=_coerce_bool(pick("enable_rerank", True), default=True),
         )

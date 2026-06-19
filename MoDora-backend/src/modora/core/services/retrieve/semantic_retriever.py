@@ -246,6 +246,17 @@ class SemanticRetriever:
         base_path = path.split("--")[-1] if "--" in path else path
         titled_data = base_path + ":" + node.data
 
+        if not bool(getattr(self.settings, "visual_relevance_check", True)):
+            llm_t0 = time.monotonic()
+            result = await self.llm.check_node(titled_data, query)
+            if self._trace_enabled():
+                logger.info(
+                    "semantic text-only relevance finished "
+                    f"(path={path}, llm_s={time.monotonic() - llm_t0:.2f}, "
+                    f"relevant={result})"
+                )
+            return result
+
         # Run PDF cropping in executor as it involves blocking IO/CPU operations
         loop = asyncio.get_running_loop()
         try:
