@@ -384,9 +384,12 @@ class AsyncRemoteLLMClient(BaseAsyncLLMClient):
                 content = response.choices[0].message.content or ""
                 usage = usage_from_response(response)
                 if usage is None:
-                    add_usage(estimate_text_tokens(prompt), estimate_text_tokens(content))
+                    prompt_tokens = estimate_text_tokens(prompt)
+                    completion_tokens = estimate_text_tokens(content)
+                    add_usage(prompt_tokens, completion_tokens)
                 else:
-                    add_usage(*usage)
+                    prompt_tokens, completion_tokens = usage
+                    add_usage(prompt_tokens, completion_tokens)
                 _inc_timing("successes")
                 _inc_timing("content_chars", len(content))
                 if self._trace_enabled():

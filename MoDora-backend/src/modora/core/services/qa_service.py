@@ -239,10 +239,12 @@ class QAService:
             )
 
         result = RetrievalResult()
+        used_semantic_vector_retrieval = False
 
         # 1. Retrieval
         stage_t0 = time.monotonic()
         if -1 in page_list and position_vector == [-1.0, -1.0]:
+            used_semantic_vector_retrieval = True
             semantic_result = await self.semantic_retriever.retrieve(
                 tree, query, source_path
             )
@@ -259,15 +261,31 @@ class QAService:
         else:
             semantic_timing = {}
             vector_timing = {}
-            # Location retrieval currently only supports single documents; can be extended later
-            actual_source = (
-                list(source_path.values())[0]
-                if isinstance(source_path, dict)
-                else source_path
-            )
-            result = self.location_retriever.retrieve(
-                tree, page_list, position_vector, actual_source
-            )
+            # Location retrieval is defined for one PDF. In multi-document mode,
+            # falling back to the first PDF gives incorrect page geometry.
+            if isinstance(source_path, dict):
+                logger.warning(
+                    "Multi-doc mode does not support location retrieval; "
+                    "falling back to semantic retrieval."
+                )
+                used_semantic_vector_retrieval = True
+                semantic_result = await self.semantic_retriever.retrieve(
+                    tree, query, source_path
+                )
+                if self.vector_retriever:
+                    vector_result = await self.vector_retriever.retrieve(
+                        tree, query, source_path
+                    )
+                else:
+                    vector_result = RetrievalResult()
+                result.update(semantic_result)
+                result.update(vector_result)
+                semantic_timing = getattr(semantic_result, "timing", {}) or {}
+                vector_timing = getattr(vector_result, "timing", {}) or {}
+            else:
+                result = self.location_retriever.retrieve(
+                    tree, page_list, position_vector, source_path
+                )
         raw_elapsed_s = time.monotonic() - stage_t0
         timing["retrieve_s"] = raw_elapsed_s
         timing["semantic_retrieve_s"] = float(
@@ -437,7 +455,11 @@ class QAService:
         if not answer_ok:
             trace.append({"step": "fallback", "reason": "verification_failed"})
             # Fallback to whole-page reasoning (multi-document mode does not support whole-page fallback yet, or only for the first document)
-            if not visual_reasoning:
+            if not isinstance(source_path, str):
+                logger.warning(
+                    "Multi-doc mode does not support whole-page fallback yet"
+                )
+            elif not visual_reasoning:
                 stage_t0 = time.monotonic()
                 clean_tree_data = tree.get_clean_structure()
                 answer = await self.remote_llm.reason_whole(
@@ -457,7 +479,7 @@ class QAService:
                             "answer_chars": len(answer or ""),
                         },
                     )
-            elif isinstance(source_path, str):
+            else:
                 stage_t0 = time.monotonic()
                 whole_doc = self.cropper.pdf_to_base64(source_path)
                 clean_tree_data = tree.get_clean_structure()
@@ -478,14 +500,10 @@ class QAService:
                             "answer_chars": len(answer or ""),
                         },
                     )
-            else:
-                logger.warning(
-                    "Multi-doc mode does not support whole-page fallback yet"
-                )
         else:
             trace.append({"step": "verification", "status": "passed"})
 
-        if -1 in page_list and position_vector == [-1.0, -1.0]:
+        if used_semantic_vector_retrieval:
             add_retriever_map(semantic_result, "semantic")
             add_retriever_map(vector_result, "vector")
         else:
