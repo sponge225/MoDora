@@ -51,6 +51,42 @@ class QAService:
     def _trace_enabled(self) -> bool:
         return bool(getattr(self.settings, "query_trace_logging", True))
 
+    def _build_evidence_doc_schema(
+        self,
+        tree: CCTree,
+        result: RetrievalResult,
+        source_path: str | dict[str, str],
+    ) -> dict:
+        """Build schema only for documents that contributed retrieved evidence."""
+        schema_scope = getattr(self.settings, "qa_schema_scope", "evidence_docs")
+        if schema_scope == "full_library":
+            return tree.get_structure()
+
+        if not isinstance(source_path, dict):
+            return tree.get_structure()
+
+        evidence_docs: list[str] = []
+        seen: set[str] = set()
+
+        for path in result.text_map.keys():
+            parts = path.split("--")
+            if len(parts) > 1:
+                doc_name = parts[1]
+                if doc_name in tree.root.children and doc_name not in seen:
+                    evidence_docs.append(doc_name)
+                    seen.add(doc_name)
+
+        for loc in result.locations:
+            doc_name = getattr(loc, "file_name", None)
+            if doc_name in tree.root.children and doc_name not in seen:
+                evidence_docs.append(doc_name)
+                seen.add(doc_name)
+
+        return {
+            doc_name: tree.root.children[doc_name].get_structure()
+            for doc_name in evidence_docs
+        }
+
     async def aclose(self) -> None:
         clients = [
             self.remote_llm,
@@ -300,6 +336,13 @@ class QAService:
         timing["vector_retrieve_s"] = float(
             vector_timing.get("vector_retrieve_s", 0.0) or 0.0
         )
+        timing["embedding_s"] = float(vector_timing.get("embedding_s", 0.0) or 0.0)
+        timing["embedding_index_s"] = float(
+            vector_timing.get("embedding_index_s", 0.0) or 0.0
+        )
+        timing["embedding_query_s"] = float(
+            vector_timing.get("embedding_query_s", 0.0) or 0.0
+        )
         elapsed_s = round(raw_elapsed_s, 2)
         if trace_enabled:
             logger.info(
@@ -315,16 +358,34 @@ class QAService:
             )
 
         # 2. Process results and reason
-        stage_t0 = time.monotonic()
-        schema = tree.get_structure()
-        raw_elapsed_s = time.monotonic() - stage_t0
-        timing["schema_s"] = raw_elapsed_s
-        elapsed_s = round(raw_elapsed_s, 2)
-        if trace_enabled:
-            logger.info(
-                f"qa stage finished (stage=schema, elapsed_s={elapsed_s})",
-                extra={"stage": "schema", "elapsed_s": elapsed_s},
-            )
+        include_schema = bool(
+            getattr(self.settings, "qa_include_schema_in_reasoning", True)
+        )
+        if include_schema:
+            stage_t0 = time.monotonic()
+            schema = self._build_evidence_doc_schema(tree, result, source_path)
+            raw_elapsed_s = time.monotonic() - stage_t0
+            timing["schema_s"] = raw_elapsed_s
+            elapsed_s = round(raw_elapsed_s, 2)
+            if trace_enabled:
+                logger.info(
+                    "qa stage finished "
+                    f"(stage=schema, elapsed_s={elapsed_s}, "
+                    f"schema_docs={len(schema)})",
+                    extra={
+                        "stage": "schema",
+                        "elapsed_s": elapsed_s,
+                        "schema_docs": len(schema),
+                    },
+                )
+        else:
+            schema = {}
+            timing["schema_s"] = 0.0
+            if trace_enabled:
+                logger.info(
+                    "qa stage skipped (stage=schema, reason=disabled_by_config)",
+                    extra={"stage": "schema", "skipped": True},
+                )
         answer = "None"
         trace = [
             {
@@ -412,7 +473,7 @@ class QAService:
                     query=query,
                     evidence=str(result.text_map),
                     images=images,
-                    schema=str(schema),
+                    schema=str(schema) if include_schema else "",
                 )
                 raw_elapsed_s = time.monotonic() - stage_t0
                 timing["reason_retrieved_s"] = raw_elapsed_s
@@ -437,29 +498,36 @@ class QAService:
             answer = "None"
 
         # 3. Verification and fallback
-        stage_t0 = time.monotonic()
-        answer_ok = await self.remote_llm.check_answer(query, answer)
-        raw_elapsed_s = time.monotonic() - stage_t0
-        timing["check_answer_s"] = raw_elapsed_s
-        elapsed_s = round(raw_elapsed_s, 2)
-        if trace_enabled:
-            logger.info(
-                "qa stage finished "
-                f"(stage=check_answer, elapsed_s={elapsed_s}, answer_ok={answer_ok})",
-                extra={
-                    "stage": "check_answer",
-                    "elapsed_s": elapsed_s,
-                    "answer_ok": answer_ok,
-                },
-            )
-        if not answer_ok:
-            trace.append({"step": "fallback", "reason": "verification_failed"})
-            # Fallback to whole-page reasoning (multi-document mode does not support whole-page fallback yet, or only for the first document)
-            if not isinstance(source_path, str):
-                logger.warning(
-                    "Multi-doc mode does not support whole-page fallback yet"
+        fallback_enabled = bool(getattr(self.settings, "qa_enable_fallback", True))
+        if fallback_enabled:
+            stage_t0 = time.monotonic()
+            answer_ok = await self.remote_llm.check_answer(query, answer)
+            raw_elapsed_s = time.monotonic() - stage_t0
+            timing["check_answer_s"] = raw_elapsed_s
+            elapsed_s = round(raw_elapsed_s, 2)
+            if trace_enabled:
+                logger.info(
+                    "qa stage finished "
+                    f"(stage=check_answer, elapsed_s={elapsed_s}, answer_ok={answer_ok})",
+                    extra={
+                        "stage": "check_answer",
+                        "elapsed_s": elapsed_s,
+                        "answer_ok": answer_ok,
+                    },
                 )
-            elif not visual_reasoning:
+        else:
+            answer_ok = None
+            timing["check_answer_s"] = 0.0
+            trace.append({"step": "fallback", "status": "disabled"})
+            if trace_enabled:
+                logger.info(
+                    "qa stage skipped (stage=check_answer, reason=fallback_disabled)",
+                    extra={"stage": "check_answer", "skipped": True},
+                )
+        if fallback_enabled and not answer_ok:
+            trace.append({"step": "fallback", "reason": "verification_failed"})
+            # Text-only fallback uses the merged tree, so it also works in multi-doc mode.
+            if not visual_reasoning:
                 stage_t0 = time.monotonic()
                 clean_tree_data = tree.get_clean_structure()
                 answer = await self.remote_llm.reason_whole(
@@ -479,6 +547,10 @@ class QAService:
                             "answer_chars": len(answer or ""),
                         },
                     )
+            elif not isinstance(source_path, str):
+                logger.warning(
+                    "Multi-doc mode does not support visual whole-page fallback yet"
+                )
             else:
                 stage_t0 = time.monotonic()
                 whole_doc = self.cropper.pdf_to_base64(source_path)
@@ -500,8 +572,10 @@ class QAService:
                             "answer_chars": len(answer or ""),
                         },
                     )
-        else:
+        elif fallback_enabled:
             trace.append({"step": "verification", "status": "passed"})
+        else:
+            trace.append({"step": "verification", "status": "skipped"})
 
         if used_semantic_vector_retrieval:
             add_retriever_map(semantic_result, "semantic")

@@ -200,6 +200,8 @@ class Settings:
     embedding_api_base: str | None = None
     embedding_api_key: str | None = None
     embedding_model_name: str | None = None
+    embedding_index_batch_size: int = 16
+    embedding_index_concurrency: int = 4
 
     rerank_api_base: str | None = None
     rerank_api_key: str | None = None
@@ -215,6 +217,9 @@ class Settings:
     remote_llm_base_delay_s: float = 1.0
     remote_llm_max_delay_s: float = 30.0
     query_trace_logging: bool = True
+    qa_include_schema_in_reasoning: bool = True
+    qa_schema_scope: str = "evidence_docs"
+    qa_enable_fallback: bool = True
     text_only_mode: bool = False
     enrich_non_text_components: bool = True
     visual_level_generation: bool = True
@@ -229,6 +234,7 @@ class Settings:
     ocr_use_table_recognition: bool = True
     ocr_use_doc_unwarping: bool = False
     allow_pdf_text_fallback: bool = False
+    get_component_timeout_s: float = 300.0
     text_extract_workers: int = 4
     pdf_text_empty_policy: str = "warn"
 
@@ -311,6 +317,12 @@ class Settings:
         embedding_api_key = _clean_str(pick("embedding_api_key", None))
         embedding_model_name = _clean_str(
             pick("embedding_model_name", "text-embedding-3-large")
+        )
+        embedding_index_batch_size = max(
+            1, int(pick("embedding_index_batch_size", 16) or 16)
+        )
+        embedding_index_concurrency = max(
+            1, int(pick("embedding_index_concurrency", 4) or 4)
         )
         rerank_api_base = _clean_str(pick("rerank_api_base", None))
         rerank_api_key = _clean_str(pick("rerank_api_key", None))
@@ -395,6 +407,9 @@ class Settings:
         allow_pdf_text_fallback = _coerce_bool(
             pick("allow_pdf_text_fallback", False), default=False
         )
+        get_component_timeout_s = max(
+            0.0, float(pick("get_component_timeout_s", 300.0) or 0.0)
+        )
         text_extract_workers = max(1, int(pick("text_extract_workers", 4) or 4))
         pdf_text_empty_policy = (
             _clean_str(pick("pdf_text_empty_policy", "warn")) or "warn"
@@ -406,6 +421,17 @@ class Settings:
         )
         query_trace_logging = _coerce_bool(
             pick("query_trace_logging", True), default=True
+        )
+        qa_include_schema_in_reasoning = _coerce_bool(
+            pick("qa_include_schema_in_reasoning", True), default=True
+        )
+        qa_schema_scope = (
+            _clean_str(pick("qa_schema_scope", "evidence_docs")) or "evidence_docs"
+        ).lower()
+        if qa_schema_scope not in {"evidence_docs", "full_library"}:
+            qa_schema_scope = "evidence_docs"
+        qa_enable_fallback = _coerce_bool(
+            pick("qa_enable_fallback", True), default=True
         )
         text_only_mode = _coerce_bool(
             pick("text_only_mode", False), default=False
@@ -460,6 +486,8 @@ class Settings:
             embedding_api_base=embedding_api_base,
             embedding_api_key=embedding_api_key,
             embedding_model_name=embedding_model_name,
+            embedding_index_batch_size=embedding_index_batch_size,
+            embedding_index_concurrency=embedding_index_concurrency,
             rerank_api_base=rerank_api_base,
             rerank_api_key=rerank_api_key,
             rerank_model_name=rerank_model_name,
@@ -472,6 +500,9 @@ class Settings:
             remote_llm_base_delay_s=remote_llm_base_delay_s,
             remote_llm_max_delay_s=remote_llm_max_delay_s,
             query_trace_logging=query_trace_logging,
+            qa_include_schema_in_reasoning=qa_include_schema_in_reasoning,
+            qa_schema_scope=qa_schema_scope,
+            qa_enable_fallback=qa_enable_fallback,
             text_only_mode=text_only_mode,
             enrich_non_text_components=enrich_non_text_components,
             visual_level_generation=visual_level_generation,
@@ -485,6 +516,7 @@ class Settings:
             ocr_use_table_recognition=ocr_use_table_recognition,
             ocr_use_doc_unwarping=ocr_use_doc_unwarping,
             allow_pdf_text_fallback=allow_pdf_text_fallback,
+            get_component_timeout_s=get_component_timeout_s,
             text_extract_workers=text_extract_workers,
             pdf_text_empty_policy=pdf_text_empty_policy,
             enable_vector_search=enable_vector_search,

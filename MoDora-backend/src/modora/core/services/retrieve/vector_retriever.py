@@ -1,7 +1,9 @@
+import asyncio
 import hashlib
 import logging
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
 import chromadb
@@ -37,6 +39,12 @@ class VectorRetriever:
         self.top_k = top_k
         self.min_score = min_score
         self.max_workers = max_workers
+        self.embedding_index_batch_size = max(
+            1, int(getattr(self.settings, "embedding_index_batch_size", 16) or 16)
+        )
+        self.embedding_index_concurrency = max(
+            1, int(getattr(self.settings, "embedding_index_concurrency", 4) or 4)
+        )
         if self.settings.chroma_persist_path:
             self.chroma_client = self._persistent_client(
                 self.settings.chroma_persist_path
@@ -127,18 +135,43 @@ class VectorRetriever:
             missing_ids = [ids[i] for i in missing_indices]
             missing_metadatas = [metadatas[i] for i in missing_indices]
 
-            new_embeddings = await self.embedding_client.embed(missing_docs)
-            if not new_embeddings or len(new_embeddings) != len(missing_docs):
-                return result
-            collection.upsert(
-                documents=missing_docs,
-                ids=missing_ids,
-                embeddings=new_embeddings,
-                metadatas=missing_metadatas,
+            embedding_t0 = time.monotonic()
+            embedded, batches = await self._embed_and_upsert_batches(
+                collection,
+                missing_docs,
+                missing_ids,
+                missing_metadatas,
             )
-            logger.info(f"Upserted {len(missing_docs)} new embeddings to Chroma.")
+            embedding_elapsed_s = time.monotonic() - embedding_t0
+            result.timing["embedding_index_s"] = (
+                result.timing.get("embedding_index_s", 0.0) + embedding_elapsed_s
+            )
+            result.timing["embedding_s"] = (
+                result.timing.get("embedding_s", 0.0) + embedding_elapsed_s
+            )
+            result.timing["embedding_index_batches"] = (
+                result.timing.get("embedding_index_batches", 0.0) + float(batches)
+            )
+            if embedded != len(missing_docs):
+                return result
+            logger.info(
+                f"Upserted {embedded} new embeddings to Chroma "
+                f"(batches={batches}, batch_size={self.embedding_index_batch_size}, "
+                f"concurrency={self.embedding_index_concurrency})."
+            )
 
-        query_embeddings = await self.embedding_client.embed([query])
+        embedding_t0 = time.monotonic()
+        query_embeddings = await self.embedding_client.embed(
+            [query],
+            source="embedding_query",
+        )
+        embedding_elapsed_s = time.monotonic() - embedding_t0
+        result.timing["embedding_query_s"] = (
+            result.timing.get("embedding_query_s", 0.0) + embedding_elapsed_s
+        )
+        result.timing["embedding_s"] = (
+            result.timing.get("embedding_s", 0.0) + embedding_elapsed_s
+        )
         if not query_embeddings:
             return result
 
@@ -188,6 +221,161 @@ class VectorRetriever:
 
         result.normalize_locations()
         return result
+
+    def _embedding_batches(
+        self,
+        documents: list[str],
+        ids: list[str],
+        metadatas: list[dict[str, str]],
+    ) -> list[tuple[list[str], list[str], list[dict[str, str]]]]:
+        size = self.embedding_index_batch_size
+        return [
+            (
+                documents[i : i + size],
+                ids[i : i + size],
+                metadatas[i : i + size],
+            )
+            for i in range(0, len(documents), size)
+        ]
+
+    async def _embed_and_upsert_batches(
+        self,
+        collection: Any,
+        documents: list[str],
+        ids: list[str],
+        metadatas: list[dict[str, str]],
+    ) -> tuple[int, int]:
+        batches = self._embedding_batches(documents, ids, metadatas)
+        if not batches:
+            return 0, 0
+
+        semaphore = asyncio.Semaphore(self.embedding_index_concurrency)
+
+        async def embed_batch(batch_idx: int, docs: list[str]):
+            async with semaphore:
+                embeddings = await self.embedding_client.embed(
+                    docs,
+                    source="embedding_index",
+                )
+                return batch_idx, embeddings
+
+        tasks = [
+            asyncio.create_task(embed_batch(batch_idx, docs))
+            for batch_idx, (docs, _ids, _metadatas) in enumerate(batches)
+        ]
+        raw_results = await asyncio.gather(*tasks)
+        embeddings_by_batch = {
+            batch_idx: embeddings for batch_idx, embeddings in raw_results
+        }
+
+        embedded = 0
+        for batch_idx, (docs, batch_ids, batch_metadatas) in enumerate(batches):
+            embeddings = embeddings_by_batch.get(batch_idx)
+            if not embeddings or len(embeddings) != len(docs):
+                raise RuntimeError(
+                    "Embedding batch returned unexpected result count "
+                    f"(batch={batch_idx}, expected={len(docs)}, "
+                    f"actual={len(embeddings) if embeddings else 0})"
+                )
+            collection.upsert(
+                documents=docs,
+                ids=batch_ids,
+                embeddings=embeddings,
+                metadatas=batch_metadatas,
+            )
+            embedded += len(docs)
+
+        return embedded, len(batches)
+
+    async def ensure_index(
+        self,
+        tree: CCTree,
+        source_path: str | dict[str, str],
+    ) -> dict[str, float | int]:
+        """Build missing vector embeddings for the current tree without querying."""
+        index_t0 = time.monotonic()
+        nodes: list[tuple[str, CCTreeNode]] = []
+        self._collect_nodes(tree.root, "root", source_path, nodes)
+
+        documents: list[str] = []
+        ids: list[str] = []
+        metadatas: list[dict[str, str]] = []
+        for path, node in nodes:
+            text = self._build_node_text(path, node)
+            if not text:
+                continue
+            source = self._get_node_source(path, source_path)
+            doc_id = f"{source}::{path}"
+            text_hash = hashlib.md5(text.encode("utf-8")).hexdigest()
+            documents.append(text)
+            ids.append(doc_id)
+            metadatas.append({"source": source, "path": path, "hash": text_hash})
+
+        stats: dict[str, float | int] = {
+            "nodes": len(nodes),
+            "documents": len(documents),
+            "existing": 0,
+            "missing": 0,
+            "embedded": 0,
+            "batches": 0,
+            "batch_size": self.embedding_index_batch_size,
+            "concurrency": self.embedding_index_concurrency,
+            "embedding_index_s": 0.0,
+            "total_s": 0.0,
+        }
+        if not documents:
+            stats["total_s"] = time.monotonic() - index_t0
+            return stats
+
+        collection = self.chroma_client.get_or_create_collection(
+            name="modora_kb",
+            metadata={"hnsw:space": "cosine"},
+        )
+        existing = collection.get(ids=ids, include=["metadatas"])
+        existing_map: dict[str, str] = {}
+        if existing and existing.get("ids"):
+            for i, doc_id in enumerate(existing["ids"]):
+                meta = existing["metadatas"][i] if existing.get("metadatas") else None
+                if meta and "hash" in meta:
+                    existing_map[doc_id] = meta["hash"]
+
+        missing_indices: list[int] = []
+        for i, doc_id in enumerate(ids):
+            if (
+                doc_id not in existing_map
+                or existing_map[doc_id] != metadatas[i]["hash"]
+            ):
+                missing_indices.append(i)
+
+        stats["existing"] = len(documents) - len(missing_indices)
+        stats["missing"] = len(missing_indices)
+        if missing_indices:
+            logger.info(
+                f"Prebuilding {len(missing_indices)} missing vector embeddings..."
+            )
+            missing_docs = [documents[i] for i in missing_indices]
+            missing_ids = [ids[i] for i in missing_indices]
+            missing_metadatas = [metadatas[i] for i in missing_indices]
+
+            embedding_t0 = time.monotonic()
+            embedded, batches = await self._embed_and_upsert_batches(
+                collection,
+                missing_docs,
+                missing_ids,
+                missing_metadatas,
+            )
+            embedding_elapsed_s = time.monotonic() - embedding_t0
+            stats["embedding_index_s"] = embedding_elapsed_s
+            stats["batches"] = batches
+            stats["embedded"] = embedded
+            logger.info(
+                f"Prebuilt {embedded} vector embeddings "
+                f"(batches={batches}, batch_size={self.embedding_index_batch_size}, "
+                f"concurrency={self.embedding_index_concurrency})."
+            )
+
+        stats["total_s"] = time.monotonic() - index_t0
+        return stats
 
     def _get_node_source(self, path: str, source_path: str | dict[str, str]) -> str:
         if isinstance(source_path, str):

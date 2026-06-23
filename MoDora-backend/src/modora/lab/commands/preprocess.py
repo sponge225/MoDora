@@ -332,6 +332,12 @@ def register(sub: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Overwrite existing res.json/co.json (disables resume)",
     )
+    p.add_argument(
+        "--get-component-timeout-s",
+        type=float,
+        default=None,
+        help="Timeout in seconds for each get_component worker task. Use 0 to disable.",
+    )
     p.set_defaults(_handler=_handle_preprocess_ocr_pipeline)
 
 
@@ -361,6 +367,13 @@ class PreprocessPipeline:
             or 4
         )
         self.text_extract_workers = max(1, self.text_extract_workers)
+        timeout_override = getattr(args, "get_component_timeout_s", None)
+        self.get_component_timeout_s = (
+            float(timeout_override)
+            if timeout_override is not None
+            else float(getattr(settings, "get_component_timeout_s", 300.0) or 0.0)
+        )
+        self.get_component_timeout_s = max(0.0, self.get_component_timeout_s)
         self.ocr_model = str(getattr(settings, "ocr_model", "") or "").lower()
         self.resume = bool(getattr(args, "resume", False)) and not bool(
             getattr(args, "overwrite", False)
@@ -381,6 +394,47 @@ class PreprocessPipeline:
         self.submit_sem = asyncio.Semaphore(self.component_workers)
         self.text_extract_sem = asyncio.Semaphore(self.text_extract_workers)
         self.co_tasks: dict[asyncio.Task, PreprocessJob] = {}
+
+    def _shutdown_process_pool(
+        self, pool: futures.ProcessPoolExecutor, reason: str
+    ) -> None:
+        processes = list((getattr(pool, "_processes", None) or {}).values())
+        for proc in processes:
+            if proc.is_alive():
+                self.logger.warning(
+                    "Terminating ProcessPool worker",
+                    extra={
+                        "task_name": "preprocess",
+                        "reason": reason,
+                        "pid": proc.pid,
+                    },
+                )
+                proc.terminate()
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    async def _get_process_pool(self) -> futures.ProcessPoolExecutor:
+        async with self.pool_lock:
+            if self.current_pool is None or getattr(self.current_pool, "_broken", False):
+                if self.current_pool:
+                    self.logger.warning(
+                        "ProcessPool broken, restarting...",
+                        extra={"task_name": "preprocess"},
+                    )
+                    self._shutdown_process_pool(self.current_pool, "broken_process_pool")
+                self.current_pool = futures.ProcessPoolExecutor(
+                    max_workers=self.component_workers
+                )
+            return self.current_pool
+
+    async def _restart_process_pool(self, reason: str) -> None:
+        async with self.pool_lock:
+            if self.current_pool:
+                self.logger.warning(
+                    "ProcessPool restarting",
+                    extra={"task_name": "preprocess", "reason": reason},
+                )
+                self._shutdown_process_pool(self.current_pool, reason)
+                self.current_pool = None
 
     def _tick(self, is_fail: bool = False, is_skip: bool = False) -> None:
         """Update progress bar and counters.
@@ -550,7 +604,43 @@ class PreprocessPipeline:
             job: The preprocessing job to submit.
             retry: Current retry count. Defaults to 0.
         """
+        max_retries = 1
         await self.submit_sem.acquire()
+        try:
+            attempt = retry
+            while True:
+                try:
+                    return await self._run_component_job_once(job, retry=attempt)
+                except asyncio.TimeoutError:
+                    await self._restart_process_pool("get_component_timeout")
+                    if attempt >= max_retries:
+                        raise
+                    self.logger.warning(
+                        f"Job {job.idx} timed out in get_component, retrying...",
+                        extra={
+                            "task_name": "preprocess",
+                            "pdf_id": job.idx,
+                            "timeout_s": self.get_component_timeout_s,
+                            "retry": attempt,
+                        },
+                    )
+                    attempt += 1
+                except futures.process.BrokenProcessPool:
+                    await self._restart_process_pool("broken_process_pool")
+                    if attempt >= max_retries:
+                        raise
+                    self.logger.warning(
+                        f"Job {job.idx} encountered BrokenProcessPool, retrying...",
+                        extra={"task_name": "preprocess", "pdf_id": job.idx, "retry": attempt},
+                    )
+                    attempt += 1
+        finally:
+            self.submit_sem.release()
+
+    async def _run_component_job_once(self, job: PreprocessJob, retry: int = 0):
+        """Run one get_component attempt in the current process pool."""
+        stage_t0 = time.monotonic()
+        timeout_s = self.get_component_timeout_s
         try:
             self.logger.info(
                 "get_component stage started",
@@ -563,41 +653,36 @@ class PreprocessPipeline:
                     "res_size_bytes": _safe_size(job.res_path),
                     "co_path": job.co_path,
                     "retry": retry,
+                    "timeout_s": timeout_s,
                 },
             )
             loop = asyncio.get_running_loop()
-            async with self.pool_lock:
-                if self.current_pool is None or getattr(
-                    self.current_pool, "_broken", False
-                ):
-                    if self.current_pool:
-                        self.logger.warning(
-                            "ProcessPool broken, restarting...",
-                            extra={"task_name": "preprocess"},
-                        )
-                        self.current_pool.shutdown(wait=False)
-                    self.current_pool = futures.ProcessPoolExecutor(
-                        max_workers=self.component_workers
-                    )
-                pool = self.current_pool
-
-            return await loop.run_in_executor(
+            pool = await self._get_process_pool()
+            future = loop.run_in_executor(
                 pool,
                 _component_worker_wrapper,
                 job.res_path,
                 job.co_path,
                 self.config_path,
             )
-        except futures.process.BrokenProcessPool:
-            if retry >= 1:
-                raise
-            self.logger.warning(
-                f"Job {job.idx} encountered BrokenProcessPool, retrying...",
-                extra={"task_name": "preprocess"},
+            if timeout_s <= 0:
+                return await future
+            return await asyncio.wait_for(future, timeout=timeout_s)
+        except asyncio.TimeoutError:
+            self.logger.error(
+                "get_component timed out",
+                extra={
+                    "task_name": "get_component",
+                    "stage": "get_component",
+                    "pdf_id": job.idx,
+                    "pdf": job.pdf_path,
+                    "co_path": job.co_path,
+                    "timeout_s": timeout_s,
+                    "elapsed_s": round(time.monotonic() - stage_t0, 2),
+                    "retry": retry,
+                },
             )
-            return await self._submit_component_job(job, retry=retry + 1)
-        finally:
-            self.submit_sem.release()
+            raise
 
     def _handle_task_done(self, t: asyncio.Task):
         """Handle the completion of a component extraction task."""

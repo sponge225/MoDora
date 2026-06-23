@@ -10,6 +10,10 @@ from typing import Any, Iterator
 class TokenUsage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    embedding_input_tokens: int = 0
+    embedding_output_tokens: int = 0
+    embedding_query_input_tokens: int = 0
+    embedding_index_input_tokens: int = 0
 
     @property
     def total_tokens(self) -> int:
@@ -20,6 +24,10 @@ class TokenUsage:
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.total_tokens,
+            "embedding_input_tokens": self.embedding_input_tokens,
+            "embedding_output_tokens": self.embedding_output_tokens,
+            "embedding_query_input_tokens": self.embedding_query_input_tokens,
+            "embedding_index_input_tokens": self.embedding_index_input_tokens,
         }
 
 
@@ -43,12 +51,26 @@ def track_token_usage() -> Iterator[TokenUsage]:
         _current_usage.reset(token)
 
 
-def add_usage(prompt_tokens: int = 0, completion_tokens: int = 0) -> None:
+def add_usage(
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    *,
+    source: str | None = None,
+) -> None:
     usage = _current_usage.get()
     if usage is None:
         return
-    usage.prompt_tokens += int(prompt_tokens or 0)
-    usage.completion_tokens += int(completion_tokens or 0)
+    prompt_tokens = int(prompt_tokens or 0)
+    completion_tokens = int(completion_tokens or 0)
+    usage.prompt_tokens += prompt_tokens
+    usage.completion_tokens += completion_tokens
+    if source and source.startswith("embedding"):
+        usage.embedding_input_tokens += prompt_tokens
+        usage.embedding_output_tokens += completion_tokens
+        if source == "embedding_query":
+            usage.embedding_query_input_tokens += prompt_tokens
+        elif source == "embedding_index":
+            usage.embedding_index_input_tokens += prompt_tokens
 
 
 def usage_from_response(response: Any) -> tuple[int, int] | None:
